@@ -448,8 +448,13 @@ fn read_color_cursor_dib(hdc: HDC, color: HBITMAP, mask: HBITMAP) -> AxResult<Cu
       DIB_RGB_COLORS,
     )
   };
-  if lines <= 0 {
-    return Err(AxError::internal("光标颜色位图 GetDIBits 失败"));
+  // GetDIBits 返回**实际扫描行数**：0 = 失败，小于请求行数 = 只写了前几行。
+  // 只判 `<= 0` 会把"部分成功"当完整成功——剩余行仍是全零（alpha 0），
+  // 渲染出来是缺了下半截的光标。光标是易变输入，宁可本形状不画也不画残影。
+  if lines <= 0 || (lines as u32) < h {
+    return Err(AxError::internal(format!(
+      "光标颜色位图 GetDIBits 行数不足（{lines}/{h}）"
+    )));
   }
   if pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
     return render_color(w, h, pitch, &pixels);
@@ -528,8 +533,12 @@ fn read_mask_dib_1bpp_rows(hdc: HDC, hbm: HBITMAP, rows: u32) -> AxResult<(Vec<u
       DIB_RGB_COLORS,
     )
   };
-  if lines <= 0 {
-    return Err(AxError::internal("掩码位图 GetDIBits 失败"));
+  // 同 `read_color_cursor_dib`：GETDIBITS 返回实际行数，部分成功会让未写到的行
+  // 保持全零（1bpp 里 0 = AND 全透明），渲染出残缺光标。不足即按失败处理。
+  if lines <= 0 || (lines as u32) < rows {
+    return Err(AxError::internal(format!(
+      "掩码位图 GetDIBits 行数不足（{lines}/{rows}）"
+    )));
   }
   Ok((bits, pitch))
 }
