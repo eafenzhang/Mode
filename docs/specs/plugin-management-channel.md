@@ -36,8 +36,34 @@ Node 服务保留为回退（`MODE_HOST_INPROCESS_CHANNELS=none`）。
 2. `officialMarketplaceEnabled` 恒为 true：与 TS 当前产品口径一致（官方平台服务
    下线不影响随包内置插件目录）。
 
+## 3.1 内置插件播种（2026-12-11 补齐）
+
+§3.2 那条"随包内置插件目录"此前**只有声明、没有实现**：`overview()` 只读
+`known_marketplaces.json`、`marketplaces/<id>/marketplace.json` 与
+`cache/mode-plugins-official/`，而三者都不由任何构建或启动步骤生产。打包形态下
+市场页因此永远是空的（`marketplaces: []` + `availablePlugins: []`），任何安装动作
+都因"找不到市场"失败。
+
+现在由 `crates/agent-server/src/plugins_seed.rs` 在 `overview()` 入口播种：
+
+| 输入 | 输出去向 |
+| --- | --- |
+| `<MODE_HOST_RESOURCES_DIR>/agent/glm/packages/*/.mode-plugin/plugin.json` | `cache/mode-plugins-official/<name>/<version>/`（整棵目录树） |
+| 同上（name/version/description） | `marketplaces/mode-plugins-official/marketplace.json` |
+| 同上（id/name/pluginCount） | `known_marketplaces.json` 的 `mode-plugins-official` 条目 |
+
+不动点：
+
+- **幂等**：缓存目录已存在则不拷贝（用户可能已在商店里启用或更新过）；
+  `known_marketplaces.json` 里的官方条目先按 id 移除再追加，重启不累积。
+- **失败不阻断启动**：任何 IO 错误只进 `ignored` 报告并继续；插件商店不可用不该让应用起不来。
+- **不硬编码插件名**：名字/版本/描述全部取自插件自己的 `plugin.json`，避免与包内容漂移。
+- **开发形态不动作**：未设 `MODE_HOST_RESOURCES_DIR`（或其中无 `packages/`）时直接返回空报告。
+
 ## 4. 验收
 
 - `cargo test -p host-channels --lib plugin_management`：转发、overview 投影、
   listen 委托、无 agent control 不可构造。
+- `cargo test -p agent-server --test plugins_seed`：播种布局、幂等、缺清单目录容错、
+  开发形态空操作，以及**端到端**（只调 `overview_with_resources`，播种被删即红）。
 - 真机：设置页插件安装/启停/取消、进度条、公开市场分段、建议引用解析。

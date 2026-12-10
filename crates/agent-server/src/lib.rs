@@ -30,6 +30,7 @@ mod memory;
 mod methods;
 mod path_safety;
 mod plugins;
+mod plugins_seed;
 mod provider_config;
 mod reverse;
 mod runtime;
@@ -51,6 +52,7 @@ pub use lifecycle::{parse_startup_args, run_main, StartupArgs, APP_SERVER_MODE, 
 pub use mcp::{McpConnection, McpHub, McpSession, McpToolDescriptor};
 pub use memory::{load_memory_section, MemoryContext, MemoryLoad};
 pub use plugins::PluginService;
+pub use plugins_seed::{seed_builtin_plugins, BuiltinSeedReport};
 pub use provider_config::{
     AccountRuntimeHeadersTarget, ApiFormat, ProviderConfigError, ProviderConfigHub, Resolution,
     ResolvedProvider, PROVIDER_UPDATE_ACCOUNT_CONFIG_METHOD,

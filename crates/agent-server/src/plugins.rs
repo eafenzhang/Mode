@@ -303,6 +303,28 @@ impl PluginService {
     }
 
     pub fn overview(&self) -> PluginsOverviewResult {
+        // 打包形态的首次调用会在这里把随包插件物化成官方市场（见 `plugins_seed`）。
+        // 放在 `snapshot()` 之前：snapshot 要扫 `cache/mode-plugins-official`，
+        // 播种完才能看到内置插件。幂等 + 失败不阻断，详情见该模块文档。
+        self.overview_with_resources(crate::plugins_seed::resources_root_from_env().as_deref())
+    }
+
+    /// `overview` 的可注入版本：资源目录由调用方给出。
+    ///
+    /// 生产走 `overview()`（读环境变量）；测试用这个把播种与查询放在同一条链路上，
+    /// 避免用例"手动播种 + 手动查询"而绕开真正的接线（那样接线被删掉测试也不会红）。
+    pub fn overview_with_resources(
+        &self,
+        resources_root: Option<&Path>,
+    ) -> PluginsOverviewResult {
+        let seed_report =
+            crate::plugins_seed::seed_builtin_plugins(&self.storage_root, resources_root);
+        if !seed_report.is_empty() {
+            eprintln!(
+                "[plugins] builtin seed: seeded={:?} skipped={:?} ignored={:?}",
+                seed_report.seeded, seed_report.skipped, seed_report.ignored
+            );
+        }
         let snapshot = self.snapshot();
         let marketplaces: Vec<PluginMarketplaceSummary> = self
             .known_marketplaces()
