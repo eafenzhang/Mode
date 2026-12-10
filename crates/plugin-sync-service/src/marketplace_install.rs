@@ -710,10 +710,27 @@ pub fn resolve_plugin_source_root(
     if let Some(source) = source.and_then(Value::as_str) {
         let stripped = source.strip_prefix("./").unwrap_or(source);
         let base_dir = resolve_marketplace_plugin_base_dir(&marketplace_dir, manifest);
-        let relative = base_dir.join(stripped);
-        if relative.is_dir() {
-            return Ok(local_source_root(relative));
+        // 相对路径必须过 resolve_within 做包含性校验，不能用 base_dir.join(stripped)：
+        // source 来自远程市场清单，`"../../../../etc"` 会被 join 直接带出市场目录，
+        // 之后整棵目录被当插件根拷进缓存。同文件的 {source:"local"} 分支与 pluginRoot
+        // 解析（resolve_marketplace_plugin_base_dir）都走 resolve_within，这里保持一致。
+        match crate::paths::resolve_within(&base_dir, stripped) {
+            Ok(relative) => {
+                if relative.is_dir() {
+                    return Ok(local_source_root(relative));
+                }
+            }
+            Err(_) => {
+                // 逃出市场目录的相对路径（或空串/`.`/`..`）不降级到 cwd 解析：
+                // `resolve_user_path` 会把相对路径接到当前目录，等于绕过上面的包含性校验。
+                if !Path::new(source).is_absolute() {
+                    return Err(format!(
+                        "Plugin source escapes marketplace directory: {source}"
+                    ));
+                }
+            }
         }
+        // 绝对路径是产品既有的显式本机路径支持（与 TS 的 `resolve(source)` 兜底同向）。
         let absolute = crate::paths::resolve_user_path(source);
         if absolute.is_dir() {
             return Ok(local_source_root(absolute));

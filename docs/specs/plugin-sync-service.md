@@ -110,6 +110,13 @@ sourceFingerprints})[..12]>`。
   重试按记录不存在走幂等清理）。
 - 路径安全：插件 id 白名单字符 `[A-Za-z0-9_.@-]` 以外替换为 `-`；官方市场改名后
   cache/data 目录旧 id 兜底（新目录优先，旧目录次之，都缺失落当前 id 目录）。
+- **版本段单独归一（2026-12-10 加固）**：cache 路径段 `<version>` 取自安装包自带的
+  `plugin.json`，属远程目录/压缩包可控输入。白名单保留了 `.`，因此 `version:".."` 能
+  原样通过 `sanitizePluginId`，再被 `path.join` 吃掉最后一段，安装目标从
+  `cache/<marketplace>/<name>/<version>` 退化成 `cache/<marketplace>`——其后的
+  rename / 覆盖复制 / 卸载 `rm -rf` 就打在市场目录本身。归一规则见 TS
+  `toSafeVersionSegment`：白名单过滤后若为空或全为点（`.` / `..` / `...`），按
+  `0.0.0` 处理；安装记录与缓存路径共用同一个归一值，保证二者一致。
 
 ### 4d.3 安装编排 `install_marketplace_plugin`
 
@@ -119,6 +126,12 @@ sourceFingerprints})[..12]>`。
   config 写回（安装即默认启用）。
 - 源：directory/local/裸字符串相对路径（含 `pluginRoot` 基准目录）+ filesystem/sea
   兜底；网络源 github/git/url/git-subdir 走 git clone 子进程（npm/pip/zip 显式不支持）。
+- **相对源必须做包含性校验（2026-12-10 加固）**：裸字符串 `source` 来自远程市场清单，
+  相对路径一律经 `resolve_within(base_dir, ..)` 解析，不得用 `base_dir.join(source)`——
+  后者会把 `"../../../../etc"` 直接带出市场目录，整棵目录随后被当作插件根拷进缓存。
+  该口径与同文件 `{source:"local"}` 分支、`pluginRoot` 解析
+  （`resolve_marketplace_plugin_base_dir`）一致；绝对路径分支（`resolve_user_path`）
+  是产品既有的显式本机路径支持，不在此列。
 - 网络源细节：`resolve_plugin_source_root` 返回 `ResolvedPluginSourceRoot { path,
   temp_dir }`，`cleanup()` 对应 TS `{path, cleanup}` 的所有权——网络 clone 落系统
   临时目录，复制进 cache 后必须清理；`MODE_GIT_BINARY` 覆盖 git 二进制；90s 超时；

@@ -25,6 +25,7 @@ import {
   isRecord,
   resolveInside,
   sanitizePluginId,
+  toSafeVersionSegment,
 } from "./helpers.js";
 import { enumeratePluginComponents, type PluginComponentGroup } from "./plugin-components.js";
 import { applyNetworkEgressEnv } from "../network/subprocess-env.js";
@@ -2432,6 +2433,9 @@ function findPluginManifestPath(rootPath: string): string | null {
 // 缓存路径段与安装记录的版本来源。优先取插件落盘 plugin.json 里的真实
 // version（与加载器 readPluginManifestFromRoot/index.ts 展示版本同源），缺失时才回退到 marketplace
 // 条目的 version，最后兜底 DEFAULT_VERSION。读取失败保持宽松回退，校验交给 validateMarketplacePlugin。
+//
+// 所有返回路径都过 toSafeVersionSegment：这个值来自远程可控的安装包 manifest，会同时进入
+// 缓存目录路径与安装记录，`".."` 之类纯点段必须在这里就归一（不能只靠下游 join 时再修）。
 function resolveInstalledPluginVersion(rootPath: string, entry: PluginMarketplaceEntry): string {
   const manifestPath = findPluginManifestPath(rootPath);
   if (manifestPath) {
@@ -2442,13 +2446,13 @@ function resolveInstalledPluginVersion(rootPath: string, entry: PluginMarketplac
         typeof parsed.version === "string" &&
         parsed.version.trim().length > 0
       ) {
-        return parsed.version;
+        return toSafeVersionSegment(parsed.version);
       }
     } catch {
       // 落到下方回退：manifest 不可读/非法时不应中断安装，版本以条目或默认值兜底。
     }
   }
-  return entry.version ?? DEFAULT_VERSION;
+  return toSafeVersionSegment(entry.version ?? DEFAULT_VERSION);
 }
 
 function readPluginManifestFromRoot(
@@ -2910,6 +2914,9 @@ export function getPluginCacheDir(
   name: string,
   version: string,
 ): string {
+  // 版本段必须走 toSafeVersionSegment：它来自插件自带 plugin.json，`version:".."` 会被
+  // path.join 吃掉最后一段，让安装/卸载的 rename、覆盖复制、rm -rf 打到 cache/<marketplace> 本身。
+  const versionSegment = toSafeVersionSegment(version);
   // 市场改名后，已装插件的文件仍在旧市场名的目录里：新目录不存在而旧目录存在时沿用旧目录，
   // 已装插件原地可用、更新也写回原处；新装插件两边都没有，落到当前目录。
   if (marketplace === MODE_OFFICIAL_MARKETPLACE_FOR_CACHE) {
@@ -2918,7 +2925,7 @@ export function getPluginCacheDir(
       "cache",
       sanitizePluginId(marketplace),
       sanitizePluginId(name),
-      sanitizePluginId(version),
+      versionSegment,
     );
     if (existsSync(current)) return current;
     const legacy = join(
@@ -2926,7 +2933,7 @@ export function getPluginCacheDir(
       "cache",
       sanitizePluginId(LEGACY_OFFICIAL_MARKETPLACE_FOR_CACHE),
       sanitizePluginId(name),
-      sanitizePluginId(version),
+      versionSegment,
     );
     return existsSync(legacy) ? legacy : current;
   }
@@ -2935,7 +2942,7 @@ export function getPluginCacheDir(
     "cache",
     sanitizePluginId(marketplace),
     sanitizePluginId(name),
-    sanitizePluginId(version),
+    versionSegment,
   );
 }
 

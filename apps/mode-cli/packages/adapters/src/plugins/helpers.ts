@@ -15,6 +15,25 @@ export function sanitizePluginId(pluginId: string): string {
   return pluginId.replace(/[^a-zA-Z0-9_.@-]/g, "-");
 }
 
+/**
+ * 把**来自插件自身元数据**的版本号归一成可安全用作单级路径段的字符串。
+ *
+ * 版本号会直接拼进 `cache/<marketplace>/<name>/<version>`（见 `getPluginCacheDir`），而这个值
+ * 取自安装包里的 `plugin.json`——即远程目录/压缩包可控。`sanitizePluginId` 只替换非白名单字符，
+ * 但 `.` 在白名单里，于是 `version = ".."` 能原样通过；`path.join` 再把最后一段吃掉，
+ * 安装目标从 `cache/<mkt>/<name>/<version>` 退化成 `cache/<mkt>`，随后的 rename / 覆盖复制 /
+ * 卸载 `rm -rf` 就打在市场目录本身。
+ *
+ * 归一规则：点号只保留在段内（`1.2.3`、`v1.2.3` 不受影响），整段全是点或为空时按未知版本处理，
+ * 与 `resolveInstalledPluginVersion` 的兜底同向（不因脏版本号中断安装）。
+ */
+export function toSafeVersionSegment(version: string): string {
+  const sanitized = sanitizePluginId(version.trim());
+  // 纯点段（".", "..", "..."）在路径语义里是当前/上级目录，不能当版本段。
+  if (sanitized.length === 0 || /^\.+$/.test(sanitized)) return "0.0.0";
+  return sanitized;
+}
+
 export function parsePathList(value: unknown): string[] {
   if (typeof value === "string") return [value];
   if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
