@@ -107,3 +107,8 @@ apps/desktop-tauri/dist-host-sidecar/
 cloud-deployment.json
 # Mode Cloud 设备令牌加密密钥（数据目录自动生成，勿提交）
 cloud-db.key
+
+# atomic-file 的跨进程锁目录（`<目标文件>.lock`，见 crates/atomic-file/src/lock.rs）。
+# 锁是运行期临时状态：进程退出后目录可能残留（崩溃/被杀时不走 Drop），
+# 跑测试会把它留在仓库里成为未跟踪噪音。注意只忽略目录形态，不忽略同名普通文件。
+*.lock/
