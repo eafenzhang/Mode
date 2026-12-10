@@ -31,6 +31,7 @@ const PROCESS_TREE_FORCE_AFTER_MS = 2_000;
 const PROCESS_TREE_WINDOWS_TASKKILL_TIMEOUT_MS = 1_000;
 const PROCESS_TREE_WINDOWS_EXIT_OBSERVATION_GRACE_MS = 250;
 const processTreeLogger = createServiceLogger("mode-agent-process-tree");
+const transportLogger = createServiceLogger("mode-agent-transport");
 
 export class ModeStdioTransport implements ModeProtocolTransport {
   readonly kind = "stdio" as const;
@@ -246,15 +247,34 @@ export class ModeStdioTransport implements ModeProtocolTransport {
     if (line.trim().length === 0) {
       return;
     }
+    let parsed: ModeProtocolMessage;
     try {
-      const parsed = modeProtocolMessageSchema.parse(JSON.parse(line));
+      parsed = modeProtocolMessageSchema.parse(JSON.parse(line));
+    } catch (error) {
+      // 单帧无法解析 → **丢弃该帧、连接保持**，不升级为会话级关闭。
+      //
+      // 原先这里 fireClose(protocol_parse_error)，等于让一个坏帧打死整条连接。两个
+      // 实际后果：① 前向兼容断裂——新版 CLI 在某个通知里多发一个字段，旧宿主就断链，
+      // 用户看到的是"连不上"而不是"少一个功能"；② 一条被截断/拼错的帧（缓冲边界竞态、
+      // 对端崩溃前写了一半）会让本可以继续的会话整体报废，而 CLI 侧对等实现
+      // （`mode-protocol/transport.ts`）遇到非法帧是回 -32600 继续处理，两侧语义不一致。
+      //
+      // 丢弃后该帧的应答缺失由请求方的既有超时兜底（请求-应答都有超时），不会静默挂死。
+      // 解析失败属于可恢复异常，按日志规范用 warn，不带 payload（避免回显未知协议数据）。
+      const reason = error instanceof Error ? error.message : String(error);
+      transportLogger.warn(undefined, `丢弃无法解析的协议帧: ${reason}`);
+      return;
+    }
+    try {
       // 协议帧分发曾同步查询系统进程表，telemetry/streaming 高峰会阻塞
       // Host event loop 并让 subagent 面板无输出。运行期 data plane 只做解析和转发；
       // 完整进程树查询严格留在 dispose cleanup 边界。
       this.messageEmitter.fire(parsed);
     } catch (error) {
+      // 订阅者抛错仍然升级为关闭：那是本进程内的逻辑错误（不是对端数据问题），
+      // 继续跑只会让后续每帧都失败，快速失败更利于定位。
       const reason = error instanceof Error ? error.message : String(error);
-      this.fireClose({ reason: `protocol_parse_error: ${reason}` });
+      this.fireClose({ reason: `protocol_dispatch_error: ${reason}` });
     }
   }
 
