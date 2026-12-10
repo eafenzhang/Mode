@@ -136,6 +136,12 @@ WebRTC 屏幕共享的端到端延迟由浏览器栈决定：30/60fps 帧量化 
     GPU 双流覆盖层只表达 alpha 混合，无法 XOR；**含 XOR 像素的形状整形状走 CPU 补丁路径**
     （背景回读本就是 CPU 路径的输入；该类形状少见，代价可控）。CPU 补丁混合按形状逐像素
     走：XOR（bg ^ color）/ 真 alpha 混合 / 替换 / 保留背景。
+  - **指针字段有效性（2026-12-10 修正）**：MSDN `DXGI_OUTDUPL_FRAME_INFO::LastMouseUpdateTime`
+    规定该值为 0 时 `PointerPosition`「is not valid and must be ignored」。纯桌面更新帧
+    （视频播放等）正是 `LastPresentTime != 0` 而 `LastMouseUpdateTime == 0` 且指针字段为零值；
+    无条件采信会让光标在每帧桌面更新时闪到左上角或被判成不可见。规则：时间戳为 0 时**沿用
+    上一次有效快照**（会话首帧即无指针信息则按不可见起步），非 0 时才采信帧内位置与可见性。
+    判定抽为纯函数 `resolve_dupl_pointer`，单测覆盖三种输入。
   - **user32 光标兜底（2026-10-13 新增）**：软件光标/虚拟显示环境（IDD 虚拟屏、远控软件接管
     显示等）下 **DUPL 完全不投递指针数据**（实机探针：200+ 次指针移动 `LastMouseUpdateTime=0`、
     `PointerShapeBufferSize=0`），`shape=None` → 光标永不合成（实机现象「画面里没有光标」）。

@@ -81,6 +81,27 @@ struct User32ShapeCache {
   key: u32,
 }
 
+/// 由 DUPL 帧内字段解析指针快照（纯函数，便于单测）。
+///
+/// MSDN：`LastMouseUpdateTime == 0` 表示本帧没有指针更新，`PointerPosition`
+/// "is not valid and must be ignored"。纯桌面更新帧（`LastPresentTime != 0` 而鼠标
+/// 未动，例如视频播放）就是这种形状；零值 Position/Visible 若被采信，光标会在每帧
+/// 桌面更新时闪到 (0,0) 附近或整帧消失。此时沿用上一次的有效快照。
+///
+/// 返回 `None` 表示"本帧无指针信息且无历史可沿用"，调用方按不可见起步。
+fn resolve_dupl_pointer(
+  last_mouse_update: i64,
+  position: (i32, i32),
+  visible: bool,
+  shape: u32,
+  previous: Option<PointerSnapshot>,
+) -> Option<PointerSnapshot> {
+  if last_mouse_update == 0 {
+    return previous;
+  }
+  Some(PointerSnapshot { x: position.0, y: position.1, shape, visible })
+}
+
 /// 指针状态快照（合成判重键）：位置 + 生效形状键 + 可见性。
 /// 相等 = 自上次合成以来指针状态无新信息，不产帧。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -909,6 +930,14 @@ pub struct DuplicationOutput {
   /// （IDD 虚拟屏、远控软件接管显示）——实机探针 200+ 次指针移动
   /// `LastMouseUpdateTime`/`PointerShapeBufferSize` 恒 0，此时指针状态切 user32 兜底。
   dupl_shape_seen: bool,
+  /// 最近一次**有效**指针快照（DUPL 指针字段被忽略时沿用它）。
+  ///
+  /// MSDN（`DXGI_OUTDUPL_FRAME_INFO::LastMouseUpdateTime`）：该值为 0 时
+  /// "the PointerPosition field is not valid and must be ignored"。纯桌面更新帧
+  /// （视频播放等）会带上 `LastPresentTime != 0` 与 `LastMouseUpdateTime == 0`
+  /// 以及零值 `PointerPosition`；直接采信会让光标在每帧桌面更新时闪到左上角
+  /// 或被判成不可见。微软自带的 DesktopDuplication 样例就是先判时间戳再取指针。
+  last_pointer: Option<PointerSnapshot>,
   /// user32 兜底的形状句柄缓存（`None` = 尚未取到形状或该句柄取形失败）。
   user32_shape: Option<User32ShapeCache>,
 }
@@ -982,6 +1011,7 @@ impl DuplicationOutput {
       last_compose_at: None,
       compose,
       dupl_shape_seen: false,
+      last_pointer: None,
       user32_shape: None,
     })
   }
@@ -1139,14 +1169,24 @@ impl DuplicationOutput {
   /// user32 兜底采样。快照的形状键：DUPL 用 `buffer_size`，user32 用句柄折叠键。
   fn resolve_pointer(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) -> PointerSnapshot {
     if self.dupl_shape_seen {
-      return PointerSnapshot {
-        x: info.PointerPosition.Position.x,
-        y: info.PointerPosition.Position.y,
-        shape: self.shape.as_ref().map_or(0, |s| s.buffer_size),
-        visible: info.PointerPosition.Visible.as_bool(),
-      };
+      let shape = self.shape.as_ref().map_or(0, |s| s.buffer_size);
+      match resolve_dupl_pointer(
+        info.LastMouseUpdateTime,
+        (info.PointerPosition.Position.x, info.PointerPosition.Position.y),
+        info.PointerPosition.Visible.as_bool(),
+        shape,
+        self.last_pointer,
+      ) {
+        Some(snapshot) => {
+          self.last_pointer = Some(snapshot);
+          snapshot
+        }
+        // 会话首帧就没有指针信息：按"不可见"起步，等真实指针事件再出光标。
+        None => PointerSnapshot { x: 0, y: 0, shape: 0, visible: false },
+      }
+    } else {
+      self.resolve_user32_pointer()
     }
-    self.resolve_user32_pointer()
   }
 
   /// user32 兜底采样（DUPL 零投递时的唯一指针源）：位置/可见性恒取 `GetCursorInfo`
@@ -1897,16 +1937,16 @@ mod cursor_blend_tests {
     // 模拟该分支的输入：alpha 全 0。
     let w = 2u32;
     let mut pixels = vec![7u8, 8, 9, 0, 4, 5, 6, 0];
-    let visible = vec![1u8; (w * 1) as usize];
-    for pixel in pixels.chunks_exact_mut(4) {
+    let visible = vec![1u8; w as usize];
+    for pixel in pixels.as_chunks_mut::<4>().0 {
       pixel[3] = 255;
     }
     let raster = CursorShapeRaster {
       w,
       h: 1,
       bgra: pixels,
-      visible: visible.clone(),
-      xor: vec![0u8; (w * 1) as usize],
+      visible,
+      xor: vec![0u8; w as usize],
     };
     // 走真实混合路径：不透明应该覆盖背景，而不是"保留背景"。
     let bg = vec![0u8, 0, 255, 255, 0, 0, 255, 255]; // 纯蓝背景（BGRA）
@@ -1937,6 +1977,37 @@ mod cursor_blend_tests {
       &[],
     );
     assert!(err.is_err(), "超大行距必须返回错误");
+  }
+
+  /// MSDN `DXGI_OUTDUPL_FRAME_INFO::LastMouseUpdateTime`：为 0 时
+  /// `PointerPosition` "is not valid and must be ignored"。锁住这条语义，
+  /// 防止有人"简化"成无条件读 Position（纯桌面更新帧会把光标闪到原点）。
+  #[test]
+  fn dupl_pointer_is_ignored_when_mouse_did_not_update() {
+    let previous = PointerSnapshot { x: 640, y: 480, shape: 7, visible: true };
+    // 纯桌面更新帧：LastPresentTime != 0，但鼠标没动 → 沿用上一次快照，
+    // 不能被帧里的零值 Position 覆盖。
+    let resolved = resolve_dupl_pointer(0, (0, 0), false, 0, Some(previous));
+    assert_eq!(resolved, Some(previous), "无指针更新时必须沿用上一次快照");
+
+    // 会话首帧就无指针信息：没有历史可沿用 → None（调用方按不可见起步）。
+    assert_eq!(resolve_dupl_pointer(0, (0, 0), false, 0, None), None);
+
+    // 真有指针更新：采信帧内字段。
+    let updated = resolve_dupl_pointer(12345, (100, 200), true, 9, Some(previous));
+    assert_eq!(
+      updated,
+      Some(PointerSnapshot { x: 100, y: 200, shape: 9, visible: true }),
+      "有指针更新时必须用帧内位置"
+    );
+
+    // 时间戳非 0 但指针隐形（例如光标移出窗口）：同样采信，visible=false 要生效。
+    let hidden = resolve_dupl_pointer(12346, (100, 200), false, 9, Some(previous));
+    assert_eq!(
+      hidden,
+      Some(PointerSnapshot { x: 100, y: 200, shape: 9, visible: false }),
+      "时间戳有效时可见性必须按帧内值"
+    );
   }
 }
 
