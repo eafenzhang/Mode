@@ -20,6 +20,43 @@ const services = await import("@mode/services");
 
 const BOT_ID = "bot-1";
 
+/**
+ * 等待群历史落盘到满足断言。
+ *
+ * 落盘有 2s 去抖（`BOT_GROUP_HISTORY_FLUSH_DEBOUNCE_MS`），而"去抖到点 + 实际写盘完成"
+ * 还要再花时间：固定 `sleep(2_100)` 只留 100ms 余量，并行跑测试套件（同文件多 test、
+ * `bot-group-history-store.test.ts` 同时写盘）时会被调度延迟吃掉，表现为随机的
+ * "历史文件里什么都没有"。这里改成轮询真值：条件满足立刻返回，超时才报错并带上最后一次
+ * 读到的内容，失败信息也能直接指出是"没写"还是"写错了"。
+ */
+async function waitForGroupHistory(
+  configDir: string,
+  predicate: (history: { bots: Record<string, Record<string, unknown[]>> }) => boolean,
+  what: string,
+): Promise<{ bots: Record<string, Record<string, unknown[]>> }> {
+  const deadline = Date.now() + 15_000;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const history = JSON.parse(
+        readFileSync(join(configDir, "bot-group-history.v1.json"), "utf8"),
+      ) as { bots: Record<string, Record<string, unknown[]>> };
+      if (predicate(history)) {
+        return history;
+      }
+    } catch (error) {
+      // 文件还没被创建/正在被原子替换：继续等，最后一次错误用于超时报错。
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(
+    `等待群历史超时（${what}）：${
+      lastError instanceof Error ? lastError.message : "条件始终不满足"
+    }`,
+  );
+}
+
 function buildBotConfig() {
   return shared.botsConfigFileSchema.parse({
     version: 3,
@@ -145,11 +182,14 @@ test("approve/reject/remove：配置持久化、缺失群报错、拒绝/移除�
   const removed = await botsService.removeBotGroup({ botId: BOT_ID, groupId: "group-A" });
   assert.equal(removed.groupChat?.permissions?.length, 0, "移除后不应残留授权");
 
-  // 群历史落盘有 2s 去抖；等待一次完整窗口后检查文件。
-  await new Promise((resolve) => setTimeout(resolve, 2_100));
-  const history = JSON.parse(
-    readFileSync(join(configDir, "bot-group-history.v1.json"), "utf8"),
-  ) as { bots: Record<string, Record<string, unknown>> };
+  // 群历史落盘有 2s 去抖；轮询到"两个群都被清空"为止（见 waitForGroupHistory 的说明）。
+  const history = await waitForGroupHistory(
+    configDir,
+    (snapshot) =>
+      snapshot.bots[BOT_ID]?.["group-A"] === undefined &&
+      snapshot.bots[BOT_ID]?.["group-B"] === undefined,
+    "拒绝/移除必须清空群 A 与群 B 历史",
+  );
   assert.equal(history.bots[BOT_ID]?.["group-A"], undefined, "拒绝/移除必须清空群 A 历史");
   assert.equal(history.bots[BOT_ID]?.["group-B"], undefined, "拒绝必须清空群 B 历史");
 });
@@ -196,10 +236,11 @@ test("群发现：首次群消息登记 pending；重复发现不重复登记；
   );
   assert.equal(permissions[0]?.status, "pending");
 
-  await new Promise((resolve) => setTimeout(resolve, 2_100));
-  const history = JSON.parse(
-    readFileSync(join(configDir, "bot-group-history.v1.json"), "utf8"),
-  ) as { bots: Record<string, Record<string, unknown[]>> };
+  const history = await waitForGroupHistory(
+    configDir,
+    (snapshot) => (snapshot.bots["bot-2"]?.["group-new"]?.length ?? 0) >= 2,
+    "未授权群消息只写历史，且两条都保留",
+  );
   assert.equal(
     history.bots["bot-2"]?.["group-new"]?.length,
     2,
@@ -262,10 +303,11 @@ test("已批准群：非 @ 静默入历史；@ 后任何成员进入触发链路
   assert.equal(permissions.length, 1, "已批准群不应再被登记为 pending");
   assert.equal(permissions[0]?.status, "approved");
 
-  await new Promise((resolve) => setTimeout(resolve, 2_100));
-  const history = JSON.parse(
-    readFileSync(join(configDir, "bot-group-history.v1.json"), "utf8"),
-  ) as { bots: Record<string, Record<string, unknown[]>> };
+  const history = await waitForGroupHistory(
+    configDir,
+    (snapshot) => (snapshot.bots["bot-3"]?.["group-live"]?.length ?? 0) >= 1,
+    "只有未 @ 的消息进入群历史，@ 触发的消息不重复写入",
+  );
   assert.equal(
     history.bots["bot-3"]?.["group-live"]?.length,
     1,

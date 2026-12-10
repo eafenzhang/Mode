@@ -14,6 +14,7 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { rmSync } from "node:fs";
+import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MessageChannel, type MessagePort as NodeMessagePort } from "node:worker_threads";
@@ -133,6 +134,36 @@ export async function callWithTimeout<T>(
   }
 }
 
+/**
+ * 取一个当前空闲的本机端口，给被测 Host 的 LAN 监听用。
+ *
+ * `restoreOnStart` 缺省为 true（R5「本机服务常驻」），生产 Host 一启动就会绑
+ * `LAN_ACCESS_DEFAULT_PORT`(45880)——即使局域网开关是关的也绑 loopback。多个用例并行
+ * （同文件多 test、多测试文件、与其它套件同时跑）会抢同一端口，后起的那个必然
+ * `EADDRINUSE`，表现为随机的 "局域网访问启动失败"。这里按进程为主机分配不同的空闲端口，
+ * Host 侧经 `MODE_LAN_ACCESS_PORT` 读入（serviceAccessor.ts），从根上消掉互抢。
+ *
+ * 仍按 127.0.0.1 探测：LAN 监听也是先绑 loopback 语义，占用面一致。
+ */
+async function pickFreeLanPort(): Promise<number> {
+  return await new Promise<number>((resolvePort, rejectPort) => {
+    const probe = createServer();
+    probe.once("error", rejectPort);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port =
+        address && typeof address === "object" && "port" in address ? Number(address.port) : 0;
+      probe.close(() => {
+        if (port > 0) {
+          resolvePort(port);
+          return;
+        }
+        rejectPort(new Error("无法分配空闲 LAN 端口"));
+      });
+    });
+  });
+}
+
 /** 起生产 Host 并等它的 `Initialize` 到齐（超时把 stderr 带出来便于定位，收摊不泄漏端口）。 */
 export async function connectProductionHost(options: {
   /** 隔离用的「家目录」：同时覆写 HOME 与 USERPROFILE（Windows 认后者、POSIX 认前者）。 */
@@ -143,15 +174,24 @@ export async function connectProductionHost(options: {
   startupId?: string;
   /** 额外的子进程环境（例如给 CUA 注入资产路径、打开原生依赖深探测）。 */
   extraEnv?: Record<string, string>;
+  /** 是否由本 fixture 自动分配空闲 LAN 端口（默认 true；传 false 时用调用方给的 env）。 */
+  isolatedLanPort?: boolean;
   env?: NodeJS.ProcessEnv;
 }): Promise<ProductionHost> {
   // `extraEnv` 先取成局部量再展开：`...(x ?? {})` 里的空对象回退是多余写法（lint 规则）。
   const extraEnv = options.extraEnv ?? {};
+  const isolatedLanPort = options.isolatedLanPort !== false;
+  // 端口在 spawn 前取好：Host 启动即恢复监听，晚给就晚了。
+  const lanPortEnv =
+    isolatedLanPort && !extraEnv.MODE_LAN_ACCESS_PORT
+      ? { MODE_LAN_ACCESS_PORT: String(await pickFreeLanPort()) }
+      : {};
   const env: NodeJS.ProcessEnv = {
     ...(options.env ?? process.env),
     HOME: options.home,
     USERPROFILE: options.home,
     MODE_HOST_STARTUP_ID: options.startupId ?? "task2-test-startup",
+    ...lanPortEnv,
     ...extraEnv,
   };
   if (options.dataBaseDir === undefined) {

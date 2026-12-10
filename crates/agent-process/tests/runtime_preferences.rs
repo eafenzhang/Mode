@@ -34,14 +34,22 @@ impl FrameLog {
         Self(path)
     }
 
+    /// 等 fixture 把反向请求的应答写进日志。
+    ///
+    /// 等待的是**截止时间**而不是固定轮数：`cargo test` 默认按核数并行，整台机器满载时
+    /// 子进程从 spawn 到写出应答可能远超常态；原来的 200×20ms（4s）预算在全量并行下会被
+    /// 调度延迟吃穿，表现为随机的「必须收到反向请求的应答」panic，而单独跑该用例必过。
+    /// 这里拉长到 30s 并按 10ms 轮询（命中即返回，正常路径不会变慢），超时仍返回 None
+    /// 由调用方断言，保留原有的失败语义。
     fn reply(&self) -> Option<Value> {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if let Ok(text) = std::fs::read_to_string(&self.0) {
                 if let Some(line) = text.lines().find(|line| line.starts_with("reply\t")) {
                     return serde_json::from_str(line.trim_start_matches("reply\t")).ok();
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
         None
     }

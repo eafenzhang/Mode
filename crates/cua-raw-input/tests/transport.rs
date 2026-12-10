@@ -1,5 +1,6 @@
 //! CUA broker socket 传输：真实平台 socket 的服务端替身。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cua_raw_input::transport::{
@@ -14,15 +15,25 @@ const HEALTH: &[u8] = b"{\"ok\":true,\"result\":{\"bundleId\":\"com.example.cua\
 const RAW_INPUT: &[u8] = b"{\"ok\":true,\"result\":{\"dispatched\":2.5}}
 ";
 
+/// 进程内单调序号：同名资源的唯一性不能只靠时间。
+///
+/// Windows 的 `SystemTime` 精度受系统时钟粒度限制（常见 1–15ms），同一进程里并行跑的
+/// 多个 `#[tokio::test]` 会在同一刻度内各调一次 `unique_path()`，纳秒后缀取到完全相同的
+/// 值 → 两个用例抢同一个管道名；`first_pipe_instance(true)` 的第二个创建者直接拿到
+/// `ERROR_ACCESS_DENIED(5)`，表现为随机的 "create named pipe: 拒绝访问"。
+/// 原子计数器不依赖时钟，天然区分并发调用。
+static NEXT_RESOURCE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_resource_id() -> u64 {
+    NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 fn unique_path() -> String {
     format!(
         r"\\.\pipe\mode-cua-transport-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        next_resource_id()
     )
 }
 
@@ -32,10 +43,7 @@ fn unique_path() -> String {
         .join(format!(
             "mode-cua-transport-{}-{}.sock",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            next_resource_id()
         ))
         .to_string_lossy()
         .into_owned()
