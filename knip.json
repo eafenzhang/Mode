@@ -85,7 +85,9 @@
     },
     "packages/web": {
       "entry": [
-        "index.html"
+        "index.html",
+        "v3.html",
+        "src/v3/entry.tsx"
       ]
     },
     "packages/rpc": {
