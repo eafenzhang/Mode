@@ -264,9 +264,16 @@ fn main() {
             .unwrap_or("")
             .to_string();
         // 反向请求的应答：记下来给测试断言，然后继续等后续请求。
-        if method.is_empty()
-            && request.get("id").and_then(Value::as_str) == Some("server-1")
-            && (request.get("result").is_some() || request.get("error").is_some())
+        //
+        // **不能按固定 id 匹配**。`external_runtime_preferences_handler` 在收到请求时用
+        // `pending.mint_request_id()` 现场生成 `runtime-preferences-<hex>-<seq>` 作为应答
+        // id（原先这里写死 `"server-1"`，只对 fixture 自己发出的反向请求成立）。外部
+        // handler 那条链路下应答 id 永远是动态值，硬编码比较导致应答被当成普通帧、日志里
+        // 没有 `reply` 行，测试只能等满超时后报「必须收到反向请求的应答」——这就是该用例
+        // 长跑必红、看起来像 flaky 的真实原因。
+        //
+        // 判据改为**协议形状**：没有 method、且有 result 或 error，就是一条应答。
+        if method.is_empty() && (request.get("result").is_some() || request.get("error").is_some())
         {
             append_log(&format!("reply\t{request}"));
             continue;
