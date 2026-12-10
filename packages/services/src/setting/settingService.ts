@@ -23,6 +23,7 @@ import { withSettingsWriteQueueTimeout } from "./settingsWriteQueue.js";
 import {
   migrateLegacyAccountConnectionSettings,
   needsLegacyAccountConnectionMigration,
+  purgeRetiredProviderFamilyDomain,
   readLegacyAccountConnectionSettingsFile,
   readIncompleteLegacyTeamConnections,
   retainLegacyAccountConnectionFields,
@@ -145,7 +146,11 @@ async function readSettingsWithMeta(): Promise<ReadSettingsResult> {
         };
       }
     }
-    const result = appSettingsSchema.safeParse(migrateLegacyAccountConnectionSettings(rawValue));
+    const result = appSettingsSchema.safeParse(
+      // 先清已下线字段再校验：`providerFamilyDomain` 的历史值会让整份设置被判非法，
+      // 而 `safeParse` 失败等于 `defaultSettings()`——用户其它设置全部丢失。
+      purgeRetiredProviderFamilyDomain(migrateLegacyAccountConnectionSettings(rawValue)),
+    );
     if (!result.success) {
       log(
         "read failed schema validation, returning defaults. error:",
@@ -413,7 +418,9 @@ export function createSettingServiceWithMigrations(): {
           )
             return;
           if (resolved.some((entry) => !entry.organizationId?.trim())) return;
-          const migrated = appSettingsSchema.parse(migrateLegacyAccountConnectionSettings(latest));
+          const migrated = appSettingsSchema.parse(
+            purgeRetiredProviderFamilyDomain(migrateLegacyAccountConnectionSettings(latest)),
+          );
           const selections: ProviderFamilyConnectionSelectionSettings = {
             ...migrated.providerFamilyConnectionSelections,
           };
