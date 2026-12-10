@@ -53,12 +53,20 @@ fn embed_manifest_via_windres(manifest_xml: &std::path::Path) {
         .status()
         .unwrap_or_else(|error| panic!("无法执行 windres（{windres}）：{error}"));
     assert!(status.success(), "windres 编译清单失败：{rc_path:?}");
-    // 用 `rustc-link-arg`（不是 `-tests`）：实测 `cargo:rustc-link-arg-tests` 对
-    // `--test` 形态的 lib 单测二进制不生效——链接命令里根本没有对应的 `-C link-arg`，
-    // 结果是编译链接都过、运行时 STATUS_ENTRYPOINT_NOT_FOUND。`rustc-link-arg` 覆盖
-    // 全部目标；对 release 二进制多嵌一份 Common-Controls v6 清单也无害（msvc 路线的
-    // Tauri 构建本来就会嵌），且能让 gnu 产物与 msvc 产物行为一致。
-    println!("cargo:rustc-link-arg={}", obj_path.display());
+    // 注入范围限定在**非 release** profile（debug/测试）。
+    //
+    // 为什么不用 `cargo:rustc-link-arg-tests`：实测它对 `--test` 形态的 lib 单测二进制
+    // 不生效——链接命令里根本没有对应的 `-C link-arg`，表现为链接成功但运行时
+    // STATUS_ENTRYPOINT_NOT_FOUND（清单没进去）。所以只能用 `rustc-link-arg`，它对
+    // 全部目标生效。
+    //
+    // 为什么必须排除 release：Tauri 打包的正式二进制本身已嵌清单，再叠一份会触发
+    // `ld: .rsrc merge failure: multiple non-default manifests`（release 构建实测），
+    // 合并结果不可预期。测试只需要 debug 侧能跑起 comctl32 v6，正式产物交回 Tauri。
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    if !is_release {
+        println!("cargo:rustc-link-arg={}", obj_path.display());
+    }
 }
 
 /// 非 Windows 目标不需要清单，保持空实现。
