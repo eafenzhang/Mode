@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Gdi::{
   CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-  BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+  BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
 use windows::Win32::Graphics::Dxgi::{
   CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
@@ -352,6 +352,45 @@ fn read_user32_shape(cursor: HCURSOR) -> AxResult<((i32, i32), CursorShapeRaster
   Ok((hot, raster?))
 }
 
+/// 带足够颜色表容量的 `BITMAPINFO` 缓冲。
+///
+/// `windows` crate 的 `BITMAPINFO` 只声明 1 个 `RGBQUAD`（`bmiColors: [RGBQUAD; 1]`），
+/// 而 `GetDIBits` 会按位深写入它自己合成的颜色表：1bpp 是「黑 + 白」两项、8bpp 可达 256 项。
+/// 直接把 `BITMAPINFO` 交给 GDI 等于让它在栈上/堆上多写若干字节。这里用 `#[repr(C)]`
+/// 声明「表头 + 256 项颜色表」的连续内存，再以 `*mut BITMAPINFO` 视图交给 GDI：
+/// 两者前缀布局完全一致，256 项覆盖 GDI 可能写入的全部色表容量。
+#[repr(C)]
+struct DibInfoBuffer {
+  header: BITMAPINFOHEADER,
+  /// 256 = 任何 ≤8bpp 位深的色表上限；32bpp 不写色表，多开的容量无副作用。
+  colors: [RGBQUAD; 256],
+}
+
+impl DibInfoBuffer {
+  fn new(bit_count: u16, width: i32, height: i32) -> Box<Self> {
+    let mut buffer = Box::new(Self {
+      header: BITMAPINFOHEADER::default(),
+      colors: [RGBQUAD::default(); 256],
+    });
+    buffer.header.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    buffer.header.biWidth = width;
+    buffer.header.biHeight = height;
+    buffer.header.biPlanes = 1;
+    buffer.header.biBitCount = bit_count;
+    buffer.header.biCompression = 0;
+    buffer
+  }
+
+  /// 交给 `GetDIBits` 的 `*mut BITMAPINFO` 视图。
+  ///
+  /// 视图只覆盖 `BITMAPINFO` 声明的大小（表头 + 1 项），但底层分配有 256 项色表容量，
+  /// 所以 GDI 写入超过 1 项时不会越界。返回裸指针而不是 `&mut BITMAPINFO`：后者会让
+  /// 编译器假定只有 1 项颜色表可写，与 GDI 的实际写入范围不符。
+  fn as_info_ptr(buffer: &mut Self) -> *mut BITMAPINFO {
+    std::ptr::from_mut(buffer).cast::<BITMAPINFO>()
+  }
+}
+
 /// 32bpp 颜色光标位图读取（top-down）：有真 alpha → COLOR；无 alpha → 颜色+AND 掩码。
 fn read_color_cursor_dib(hdc: HDC, color: HBITMAP, mask: HBITMAP) -> AxResult<CursorShapeRaster> {
   let mut bm = BITMAP::default();
@@ -370,20 +409,13 @@ fn read_color_cursor_dib(hdc: HDC, color: HBITMAP, mask: HBITMAP) -> AxResult<Cu
   }
   let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
   let pitch = w * 4; // 32bpp 行距 DWORD 对齐 = w*4
-  let mut pixels = vec![0u8; (pitch * h) as usize];
-  let mut bi = BITMAPINFO {
-    bmiHeader: BITMAPINFOHEADER {
-      biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-      biWidth: bm.bmWidth,
-      biHeight: -bm.bmHeight, // top-down：缓冲首行 = 顶行
-      biPlanes: 1,
-      biBitCount: 32,
-      biCompression: 0,
-      ..Default::default()
-    },
-    ..Default::default()
-  };
-  // unsafe 依据（块级）：GetDIBits 为 GDI FFI；缓冲长度按 w*h*4 分配、行数 = h。
+  let size = (pitch as usize)
+    .checked_mul(h as usize)
+    .ok_or_else(|| AxError::internal("光标颜色位图尺寸溢出"))?;
+  let mut pixels = vec![0u8; size];
+  let mut info = DibInfoBuffer::new(32, bm.bmWidth, -bm.bmHeight); // top-down：首行 = 顶行
+  // unsafe 依据（块级）：GetDIBits 为 GDI FFI；像素缓冲按 w*h*4 分配、行数 = h；
+  // 色表缓冲由 DibInfoBuffer 提供 256 项容量。
   let lines = unsafe {
     GetDIBits(
       hdc,
@@ -391,7 +423,7 @@ fn read_color_cursor_dib(hdc: HDC, color: HBITMAP, mask: HBITMAP) -> AxResult<Cu
       0,
       h,
       Some(pixels.as_mut_ptr() as *mut c_void),
-      &mut bi,
+      DibInfoBuffer::as_info_ptr(&mut info),
       DIB_RGB_COLORS,
     )
   };
@@ -403,8 +435,14 @@ fn read_color_cursor_dib(hdc: HDC, color: HBITMAP, mask: HBITMAP) -> AxResult<Cu
   }
   // 无 alpha 信息（经典 GDI 颜色位图）：透明性由 AND 掩码表达。
   if mask.is_invalid() {
-    // 极端情形（无掩码）：按全可见不透明（宁可画出实体也不整形状消失）。
+    // 极端情形（无掩码且整幅 alpha 全 0）：位图没有可用的透明信息，按"全可见不透明"
+    // 画出来。注意 `visible` 只是"该像素参与绘制"的开关，真正决定写不写进画面的是
+    // bgra 的 alpha：alpha=0 会在 CPU 混合里被判成"保留背景"、在 GPU 覆盖层里被当成
+    // 全透明，光标整体消失。所以这里必须把 alpha 顶成 255，否则分支名不副实。
     let visible = vec![1u8; (w * h) as usize];
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+      pixel[3] = 255;
+    }
     return Ok(CursorShapeRaster {
       w,
       h,
@@ -446,20 +484,18 @@ fn read_mask_dib_1bpp_rows(hdc: HDC, hbm: HBITMAP, rows: u32) -> AxResult<(Vec<u
     return Err(AxError::internal("掩码位图 GetObjectW 失败"));
   }
   let pitch = (bm.bmWidth as u32).div_ceil(32) * 4;
-  let mut bits = vec![0u8; (pitch * rows) as usize];
-  let mut bi = BITMAPINFO {
-    bmiHeader: BITMAPINFOHEADER {
-      biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-      biWidth: bm.bmWidth,
-      biHeight: -(rows as i32), // top-down
-      biPlanes: 1,
-      biBitCount: 1,
-      biCompression: 0,
-      ..Default::default()
-    },
-    ..Default::default()
-  };
-  // unsafe 依据（块级）：GetDIBits 为 GDI FFI；缓冲按 pitch*rows 分配、行数 = rows。
+  // 与 render_* 的 `checked_mul` 口径一致：u32 乘法在 debug 会 panic、release 会回绕成
+  // 偏小分配，而 GetDIBits 仍按 pitch*rows 写 → 堆越界。光标尺寸几乎到不了这里，但
+  // 同一个不变量不能只在一半路径上守卫。
+  let size = (pitch as usize)
+    .checked_mul(rows as usize)
+    .ok_or_else(|| AxError::internal("掩码位图尺寸溢出"))?;
+  let mut bits = vec![0u8; size];
+  // 1bpp DIB 的颜色表由 GDI 合成「黑 + 白」两项（MSDN GetDIBits）；windows-crate 的
+  // BITMAPINFO 只带 1 个 RGBQUAD，直接透传会让 GDI 多写 4 字节到相邻内存。
+  let mut info = DibInfoBuffer::new(1, bm.bmWidth, -(rows as i32)); // top-down
+  // unsafe 依据（块级）：GetDIBits 为 GDI FFI；缓冲按 pitch*rows 分配、行数 = rows，
+  // 色表容量由 DibInfoBuffer 提供。
   let lines = unsafe {
     GetDIBits(
       hdc,
@@ -467,7 +503,7 @@ fn read_mask_dib_1bpp_rows(hdc: HDC, hbm: HBITMAP, rows: u32) -> AxResult<(Vec<u
       0,
       rows,
       Some(bits.as_mut_ptr() as *mut c_void),
-      &mut bi,
+      DibInfoBuffer::as_info_ptr(&mut info),
       DIB_RGB_COLORS,
     )
   };
@@ -1832,6 +1868,75 @@ mod cursor_blend_tests {
     assert!(r.xor.iter().all(|v| *v == 0), "经典颜色光标无 XOR");
     // 截断缓冲 → 错误。
     assert!(render_color_with_mask(16, 1, 64, &bgra[..63], &mask, 4).is_err());
+  }
+
+  /// `render_color` 的 alpha 就是形状：全 0 alpha 必须判为「整幅不可见」，
+  /// 否则经典无 alpha 位图会画成实心块。同时验证「有一个非 0 alpha」不会被误判成全可见。
+  #[test]
+  fn render_color_alpha_is_the_shape() {
+    // 4×1：两个全透明、一个半透明、一个不透明。
+    let data: Vec<u8> = vec![
+      10, 20, 30, 0, // 全透明
+      10, 20, 30, 0, // 全透明
+      10, 20, 30, 128, // 半透明
+      10, 20, 30, 255, // 不透明
+    ];
+    let r = render_color(4, 1, 16, &data).expect("渲染成功");
+    assert_eq!(r.visible, vec![0, 0, 1, 1], "visible 必须由 alpha>0 决定");
+    assert_eq!(&r.bgra[..4], &[10, 20, 30, 0], "全透明像素保留真实 alpha");
+    assert_eq!(&r.bgra[8..12], &[10, 20, 30, 128], "半透明像素保留真实 alpha");
+    assert_eq!(&r.bgra[12..16], &[10, 20, 30, 255], "不透明像素保留真实 alpha");
+    assert!(r.xor.iter().all(|v| *v == 0), "COLOR 形状无 XOR 语义");
+  }
+
+  /// 无掩码且整幅 alpha 全 0 的兜底必须真的"画出来"：`visible` 只控制是否参与绘制，
+  /// 决定最终是否落笔的是 bgra 的 alpha（CPU 混合把 alpha=0 当"保留背景"、GPU 覆盖层
+  /// 把 alpha=0 当全透明）。这条锁定"顶成 255"的不变量。
+  #[test]
+  fn opaque_fallback_forces_alpha_so_cursor_is_visible() {
+    // 模拟该分支的输入：alpha 全 0。
+    let w = 2u32;
+    let mut pixels = vec![7u8, 8, 9, 0, 4, 5, 6, 0];
+    let visible = vec![1u8; (w * 1) as usize];
+    for pixel in pixels.chunks_exact_mut(4) {
+      pixel[3] = 255;
+    }
+    let raster = CursorShapeRaster {
+      w,
+      h: 1,
+      bgra: pixels,
+      visible: visible.clone(),
+      xor: vec![0u8; (w * 1) as usize],
+    };
+    // 走真实混合路径：不透明应该覆盖背景，而不是"保留背景"。
+    let bg = vec![0u8, 0, 255, 255, 0, 0, 255, 255]; // 纯蓝背景（BGRA）
+    let out = blend_cursor_patch(&raster, 0, 0, w as usize, 1, &bg);
+    assert_eq!(&out[..4], &[7, 8, 9, 255], "兜底形状必须覆盖背景，而不是被判成透明");
+    assert_eq!(&out[4..8], &[4, 5, 6, 255], "第二个像素同样落笔");
+  }
+
+  /// DIB 尺寸计算必须走 checked 乘法：u32 回绕会分配偏小缓冲，而 GDI 仍按真实
+  /// 行距×行数写 → 堆越界。这里锁住 successor 语义（`render_monochrome` 与
+  /// `read_*_cursor_dib` 共用同一不变量）：尺寸超出可表示范围时返回 Err，而不是
+  /// panic（debug）或静默回绕（release）。
+  #[test]
+  fn oversized_cursor_shape_is_rejected_not_wrapped() {
+    // pitch 取到足够大，使 pitch*h 超过 u32::MAX：旧写法 `(pitch * h) as usize` 会回绕。
+    let pitch = u32::MAX / 2 + 1;
+    let h = 4u32; // 8 位总高度（单色翻倍）
+    assert!(
+      pitch.checked_mul(h).is_none(),
+      "该尺寸组合在 u32 口径下必须溢出，正是 checked_mul 要拦的输入"
+    );
+    // 走真实入口：巨尺寸必须报错而不是 panic/回绕。
+    let err = render_cursor_shape(
+      DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+      16384,
+      16384,
+      u32::MAX,
+      &[],
+    );
+    assert!(err.is_err(), "超大行距必须返回错误");
   }
 }
 

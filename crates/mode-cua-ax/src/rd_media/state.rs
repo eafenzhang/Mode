@@ -65,7 +65,7 @@ pub struct FramePacer {
 
 fn interval_ms_for(fps: u32) -> u64 {
     let fps = fps.max(1) as u64;
-    (1000 + fps - 1) / fps
+    1000_u64.div_ceil(fps)
 }
 
 impl FramePacer {
