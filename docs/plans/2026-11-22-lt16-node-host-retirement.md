@@ -15,7 +15,7 @@
 | 16.2b 命令队列/交互 | ✅ 已收口 | `574877ab1`、`42d16bef5`（209 测试全过，当期） |
 | 16.2c snapshot/事件/写面 | 🟡 大部分已落 | `02d76edce` → `62c15bdd5`（修正虚报）→ 后续 10 提交；剩 rename 的 v4 同步与 3 个旧 facade 命令 |
 | 16.3 window-controller | 🟡 主链已落 | `fa39214f6`…`df94025dd`；剩 remote source 聚合与 registerSource 对外接线 |
-| 16.4a lan-access | 🟡 首切 + supervisor 已落，**未翻转** | `a7c78bfed`…`86bf08fbc`；inprocess 仍 `lan_host: None` |
+| 16.4a lan-access | 🟢 **管理面已翻转**（2026-12-11） | `be28556`：壳内 `lan_host.rs` 构造进程级 `LanHostSupervisor` 并注入 `lan_host`；Node 经 `MODE_LAN_HOST_INPROCESS=1` 让出监听（频道仍装配，对端侧方法留在 Node） |
 | 16.4b remote-desktop | 🟡 设置面 + 会话状态机 + 显示器/编码能力已落，**未翻面** | 会话面只剩媒体/信令链路与控制器侧三步协议（见 `docs/specs/remote-desktop-session.md`） |
 | 16.4c remote-v3 | ⬜ 未开始 | 仅调查拆分（`a249f1229`） |
 | 16.4d remote workspaces | ✅ **已翻面**（LAN 可用，其余降级为可读错误） | `c6ac57065`：频道进 `service_channel_names()` + inprocess 默认集；LanTransportPort + 分派器 + 远端频道代理已装配。SSH/WSL/Docker/v3 端口未做，这些目标返回准确错误 |
@@ -141,13 +141,27 @@ getState 读实时状态；未注入时显式报错/offline 快照。**宿主监
 注入频道；`WsHostDeps.agent_control` 补 LAN 客户端 agent 频道。**16.4a 剩余**：
 inprocess 装配 supervisor（ServerInfo/工作区动态投影、设置持久化、Host 代重建）、
 静态 Web 资源与公网中继、discoverPeers（lan-discovery 复用）、pairPeer/getPeerWorkspaces（lan_peer_client：配对换令牌/公网端点自动生成/合并、端点优先级探测）均已接；**仅剩宿主 supervisor 装配与翻转**。
-**翻转约束（必须先解决再接线）**：Node Host 的 `lanAccessService` 仍按
-`restoreOnStart` 启动自己的 loopback/LAN 监听并持有配对状态；Rust supervisor
-一旦同时上电会出现双监听（45880 被 Node 占用→回落随机端口）与状态分叉。
-翻转必须是一个原子改动：先停/删 Node 侧 LAN server 启动点，再由**进程级单例**
-（不是每 window 一个）Rust supervisor 接管；需要真机验证「允许局域网直连」与
-桌面↔桌面挂接。工作区列表投影（ServerInfoConfig.workspaces）也需从当前打开的
-workspace 集合注入，不能沿用 from_env 的 cwd 兜底。`w6:readiness` 四组 blocker（stdioFrames/stdoutGuard/host-sidecar/
+**翻转约束（✅ 已于 2026-12-11 解决，`be28556`）**：原约束是 Node Host 的
+`lanAccessService` 按 `restoreOnStart` 启动自己的 loopback/LAN 监听并持有配对状态，
+Rust supervisor 同时上电会双监听（45880 被 Node 占用→回落随机端口）与状态分叉。
+
+落地方案（原子改动，两侧判据一致）：
+- 壳内 `apps/desktop-tauri/src-tauri/src/lan_host.rs` 构造**进程级单例**
+  `LanHostSupervisor`（不是每 window 一个），`main.rs` 在 `host::start` **之前**完成
+  构造并经 `host::set_lan_host_inprocess` 记录结果；
+- `HostConfig.lan_host_inprocess` → `MODE_LAN_HOST_INPROCESS=1`，Node 的
+  `lanAccessService` 见到即跳过监听（频道仍装配：`discoverPeers`/`pairPeer` 等
+  对端侧方法本次未翻转，仍在 Node）；
+- `inprocess.rs` 只在真的装配了 supervisor 时才接管 `lan-access` 频道，
+  否则留给 Node——保证「谁说接管、谁真实现」，不会出现两头空的组合。
+
+实测（干净数据目录，Windows x64）：开关 false → `127.0.0.1:<随机>` 回环常驻；
+开关 true → `0.0.0.0:45880`；两次 `netstat` 的监听者 PID 均为 `ModeTauri.exe`，
+`node.exe` 始终不监听。`/api/server-info` 与 `/api/rpc-host-capability` 均 200。
+
+**仍未完成**：`ServerInfoConfig.workspaces` 仍是 `from_env()` 的 cwd 兜底，
+需从当前打开的 workspace 集合投影（待 window-controller 事件接入）；
+跨设备配对与桌面↔桌面挂接需真机验收。`w6:readiness` 四组 blocker（stdioFrames/stdoutGuard/host-sidecar/
 node-agent-fallback）均为 Node Host 发运物，随 16.6 删除归零。 |
 |  |  | 🟡 收口盘点（2026-11-22，实测）。**host-standalone 6120 行/25 文件**：已由 Rust 接管但仍留 TS——windowController（801+556+359=1716；RPC 已翻面）；仍唯一由 Node 提供——remoteWorkspaceService 959、remoteDesktopService 575、lanAccessService 377（Rust 频道已接管 RPC，supervisor 未接线、Node 仍起监听）、serviceAccessor 502（automation/bots/registry 编排）、index 474（sidecar 入口/stdio/stdoutGuard）；骨架约 1.5k（startupMapping 299、nativeDeps 245、channelGuard 122、scopedAttachments 110、logFile 109、dataRoot 107、stdioFrames 97、rendererConnectionScope 93、bundledAgentRuntime 93、stdoutGuard 87、runtimeResources 54、remoteAssets 54、webAssets 24、internalServiceMembers 23）。<br>**Node-only 频道（相对 Rust 29 个频道常量）共 17 个**：bots、coding-plan-subscription、conversation-share、cua-permission、cua-pip-session、mode-session、model-selection、oauth、off-peak-task、onboarding-record、orcarouter、plugin-management、plugins、provider-provisioning-target、provider-settings、remote、remote-desktop。renderer/platform 实测消费：remoteV3（SettingsPage onDidChange/listHosts）、remote-desktop（desktopPlatform/desktopLocalDisplays 桥）、remote（远程工作区管理）、lan-access（WebRemoteControlDialog/desktopPlatform）；其余多为 Node 内部服务或已被 mode-agent/mode-task 方法面覆盖，删除频道前需逐项复核 ServiceChannels 引用。<br>**Node 内部运行时**（无独立频道、随 serviceAccessor 启动）：AutomationRuntime（`crates/automation-runtime` 已有 start，Tauri 未接线）、Bot 桥（`crates/bots-core` 存在，服务装配未接）、LAN server（Rust supervisor 已备）、remoteV3/remoteDesktop 运行时。<br>**readiness 四组 blocker → 删除条件**：stdioFrames(6)/stdoutGuard(6)=host-standalone index + sidecar-host + `rpc-wire::stdio`，需 Tauri 停止 spawn sidecar；host-sidecar(119 product/22 文件)=build-host-sidecar/staging/harness/bench，同一条件；node-agent-fallback(95/34)=bundled-agents + prepare/stage 脚本 + node.ts 回退查找，需 agent CLI 全原生且移除回退随包。<br>**16.5 门槛**：G1 16.4 全家 Rust 化 + WebRTC 方案；G2 automation/bots/off-peak 宿主迁移（crates 已有 runtime/仓储，缺进程内装配）；G3 LAN supervisor 进程级单例 + 停 Node lanAccessService；G4 mode-task 旧 facade 残余（setModel/compact/goal/stream 事件，仅 bots/automation 用）随 G2 处理；G5 移除 sidecar 启动链（host.rs/build-host-sidecar/staging）→ 四组归零。<br>**量化目标**：删除 ≈ 6.1k TS + host-sidecar 组 22 文件 + node-agent-fallback 34 文件。 |
 | 16.5 | **host-standalone 收口** | 骨架（~4.4k 行）随上述面退役：stdioFrames/stdoutGuard/scopedAttachments/rendererConnectionScope 退场 | 16.1–16.4 | `w6:readiness` 四组 blocker 归零 |
