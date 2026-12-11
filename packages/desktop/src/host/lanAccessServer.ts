@@ -72,7 +72,7 @@ export interface LanAccessServerHandle {
   /**
    * 本机 HTTP/WS 实际监听端口（loopback 与 LAN 模式都有值）。
    * `getState().port` 只在 LAN 暴露时返回值；v3 隧道的 `getLocalApi()` 必须用本方法，
-   * 否则关闭「允许局域网直连」后会拿不到本机服务端口。
+   * 否则关闭「允许被远程控制」后会拿不到本机服务端口。
    */
   getLocalApiPort(): number;
   /**
@@ -117,7 +117,7 @@ export interface StartLanAccessServerParams {
   /**
    * loopback-only 模式（2026-11-19）：只绑定 `127.0.0.1`，供 v3 远程工作区/远程桌面
    * 通过 E2EE 隧道调用本机 HTTP/WS。该模式不启动 LAN 发现与内置 Relay 隧道、不向
-   * 设备目录上报地址，`getState().enabled` 为 false；由「允许局域网直连」设置决定。
+   * 设备目录上报地址，`getState().enabled` 为 false；由「允许被远程控制」设置决定。
    */
   localOnly?: boolean;
   /** Web/手机远控静态资源目录；缺省 API-only。localOnly 模式不挂载。 */

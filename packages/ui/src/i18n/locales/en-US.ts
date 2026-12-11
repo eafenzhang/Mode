@@ -6380,12 +6380,12 @@ const enUS: Record<string, string> = {
     "Mode will verify the Computer Use tools against the exact session when your first session starts.",
   "settings.computerUse.title": "Computer Use",
   "settings.lanAccess.description":
-    "Only controls whether this machine publishes LAN addresses and accepts direct connections: when off, LAN discovery and the external listener stay off, and remote control falls back to encrypted Relay transport with no loss of functionality.",
-  "settings.lanAccess.enable": "Allow LAN direct",
+    "Whether this machine acts as a controlled host: when on, same-account devices can connect over a direct path or the public Relay; when off, only local access remains and external devices cannot connect.",
+  "settings.lanAccess.enable": "Allow being remote-controlled",
   "settings.lanAccess.statusEnabled":
     "On: {address}. Same-account devices try a direct path first to cut relay latency.",
   "settings.lanAccess.statusDisabled":
-    "Off: same-account devices go through encrypted Relay. Remote control and remote workspaces still work.",
+    "Off: this machine is not reachable from other devices (remote workspaces included).",
   "settings.lanAccess.pairCode": "Pairing code",
   "settings.lanAccess.pairCodeFailed": "Failed to generate the pairing code",
   "settings.lanAccess.toggleFailed": "Failed to change LAN access",
@@ -6398,9 +6398,9 @@ const enUS: Record<string, string> = {
   "settings.remoteDesktop.title": "Remote control",
   "settings.remoteDesktop.sectionDescription":
     "Remote control only works between devices on the same account: the device directory comes from the account service, traffic is Noise end-to-end encrypted, and no pairing code or shared LAN is required.",
-  "settings.remoteDesktop.enable": "Allow remote control",
+  "settings.remoteDesktop.enable": "Allow being remote-desktop controlled",
   "settings.remoteDesktop.statusEnabled":
-    "On. Same-account devices can start a remote desktop; remote workspaces use the same channel.",
+    "On. Same-account devices can start a remote desktop session and see/control this screen.",
   "settings.remoteDesktop.statusDisabled":
     "Off. Remote desktop requests from same-account devices are rejected outright (default).",
   "settings.remoteDesktop.toggleFailed": "Couldn't change Remote Desktop",
@@ -6425,7 +6425,7 @@ const enUS: Record<string, string> = {
   "remoteDesktop.devices.login": "Sign in",
   "remoteDesktop.devices.emptyNoHost": "No online host on this account yet",
   "remoteDesktop.devices.emptyNoHostHint":
-    'Sign in with the same account on another device and turn on "Allow remote control" under Settings → Remote control. The controlled side does not need "Allow LAN direct".',
+    'Sign in with the same account on another device and turn on "Allow being remote-controlled" under Settings → Remote control. To see the screen, also turn on "Allow being remote-desktop controlled".',
   "remoteDesktop.devices.retry": "Retry",
   "remoteDesktop.devices.openLanAccess": "Open remote control settings",
   // Quality presets (P1-3): chosen before connecting, sent with the session request.

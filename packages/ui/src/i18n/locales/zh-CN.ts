@@ -6084,11 +6084,11 @@ const zhCN: Record<string, string> = {
     "首个会话启动时，Mode 会针对该会话精确验证电脑控制工具。",
   "settings.computerUse.title": "电脑控制",
   "settings.lanAccess.description":
-    "只控制是否向同一局域网/Tailscale 暴露本机地址并允许直连：关闭后不启动局域网发现、不对外监听，远程控制改走 Relay 加密中转，功能不受影响。",
-  "settings.lanAccess.enable": "允许局域网直连",
+    "本机是否作为被控端对外提供服务：开启后同账号设备可通过直连或公网 Relay 接入；关闭后本机只保留本机访问，外部设备无法连接。",
+  "settings.lanAccess.enable": "允许被远程控制",
   "settings.lanAccess.statusEnabled": "已开启：{address}。同账号设备会优先尝试直连，降低中转延迟。",
   "settings.lanAccess.statusDisabled":
-    "未开启：同账号设备经 Relay 加密中转；远程控制与远程工作区仍可用。",
+    "未开启：本机不对外提供服务，同账号设备无法连接（含远程工作区）。",
   "settings.lanAccess.pairCode": "配对码",
   "settings.lanAccess.pairCodeFailed": "生成配对码失败",
   "settings.lanAccess.toggleFailed": "切换局域网访问失败",
@@ -6099,9 +6099,9 @@ const zhCN: Record<string, string> = {
   "settings.remoteDesktop.title": "远程控制",
   "settings.remoteDesktop.sectionDescription":
     "开启后本机作为被控 Host 上线：登录同一台远程控制服务的设备可直接发起连接，全程 Noise 端到端加密，无需配对码，也不要求两台设备在同一局域网。",
-  "settings.remoteDesktop.enable": "允许被远程控制",
+  "settings.remoteDesktop.enable": "允许被远程桌面",
   "settings.remoteDesktop.statusEnabled":
-    "已开启；同账号设备可发起远程桌面，远程工作区也走这条通道。",
+    "已开启；同账号设备可发起远程桌面会话，看到并操作本机画面。",
   "settings.remoteDesktop.statusDisabled":
     "未开启；同账号设备发起的远程桌面请求会被直接拒绝（默认关闭）。",
   "settings.remoteDesktop.toggleFailed": "切换远程桌面失败",
@@ -6126,7 +6126,7 @@ const zhCN: Record<string, string> = {
   "remoteDesktop.devices.login": "登录账号",
   "remoteDesktop.devices.emptyNoHost": "同账号下还没有在线的 Host",
   "remoteDesktop.devices.emptyNoHostHint":
-    "请在另一台设备登录同一账号，并在「设置 → 远程控制」开启「允许被远程控制」；被控端无需开启「允许局域网直连」。",
+    "请在另一台设备登录同一账号，并在「设置 → 远程控制」开启「允许被远程控制」；如需看画面还需开启「允许被远程桌面」。",
   "remoteDesktop.devices.retry": "重试",
   "remoteDesktop.devices.openLanAccess": "打开远程控制设置",
   // 画质档位（P1-3）：连接前选择，随会话请求下发给被控。
@@ -6244,7 +6244,7 @@ const zhCN: Record<string, string> = {
   "remoteDesktop.error.disabled": "对端未开启远程桌面。",
   "remoteDesktop.error.busy": "对端正在被其它设备控制。",
   "remoteDesktop.error.unsupported":
-    "对端不支持远程桌面（请确认对端已开启「允许被远程控制」，并运行同一版本后重启）。",
+    "对端不支持远程桌面（请确认对端已开启「允许被远程桌面」，并运行同一版本后重启）。",
   "remoteDesktop.error.unauthorized": "设备授权已失效，请重新登录账号后重试。",
   "remoteDesktop.error.stale_ticket": "会话票据已过期，请重试。",
   "remoteDesktop.error.locally_controlled": "本机正在被远程控制，请先断开。",
