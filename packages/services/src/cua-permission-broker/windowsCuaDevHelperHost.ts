@@ -328,6 +328,10 @@ export class WindowsCuaHelperHost implements ManagedCuaProductHelperHost {
         //（`[rd_media]` 运行告警必须落盘，spec: lan-remote-desktop-native-media 失败语义）；
         // stdout 同时被排空，避免不读管道写满阻塞子进程。
         silent: true,
+        // Windows 上必须显式隐藏控制台：`silent` 只把 stdio 换成管道，**不**阻止系统给
+        // 子进程分配控制台窗口。缺这一项的表现就是桌面端启动时命令行窗口一闪而过。
+        // 类型见 `WindowsCuaForkOptions`（`@types/node` 的 `ForkOptions` 没声明这个字段）。
+        windowsHide: true,
       });
     } catch (error) {
       const startupError = asError(error);

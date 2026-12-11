@@ -1,6 +1,16 @@
 import { fork as nodeFork, type ForkOptions } from "node:child_process";
 import type { Readable } from "node:stream";
 
+/**
+ * `fork` 的选项加上 `windowsHide`。
+ *
+ * `@types/node` 的 `ForkOptions` 继承 `ProcessEnvOptions`，而 `windowsHide` 定义在
+ * 兄弟接口 `CommonOptions` 上——**类型没声明，但运行时支持**（`fork` 把它透传给
+ * `spawn` 的 `CommonSpawnOptions`）。不补这个字段的后果是 Windows 上每次拉起
+ * CUA Helper 都弹一个一闪而过的控制台窗口。
+ */
+export type WindowsCuaForkOptions = ForkOptions & { windowsHide?: boolean };
+
 import {
   mintBrokerSocketPath,
   probeHelperHealth,
@@ -32,7 +42,7 @@ export interface WindowsCuaChild {
 
 export interface WindowsCuaChildProcessAdapter {
   /** command 是运行时 Node/Electron，argv[0] 是 Helper entry。 */
-  fork(command: string, argv: string[], options: ForkOptions): WindowsCuaChild;
+  fork(command: string, argv: string[], options: WindowsCuaForkOptions): WindowsCuaChild;
 }
 
 export interface WindowsCuaHelperHostOptions {
