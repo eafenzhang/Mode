@@ -372,6 +372,19 @@ fn json_text(json: serde_json::Value) -> Value {
     Value::Json(json.to_string())
 }
 
+/// v4 subscribe 的响应必须是 **`{ ack: … }`**，不能是裸 ack。
+///
+/// 三个 subscribe（conversation / sessions-index / workspace-config）的 TS 契约都用
+/// `z.object({ ack: subscribeAckSchema }).strict()` 校验，调用方按 `result.ack.subscriptionId`
+/// 取值。早先这里直接回 `to_value(&subscription.ack)`，于是渲染层拿到 `{subscriptionId:…}`
+/// 后解出 `result.ack === undefined`，报
+/// `Cannot read properties of undefined (reading 'subscriptionId')`——
+/// 任务列表与对话面板都会因此整块失败。包装只在这一处做，避免三份拷贝再次漂移。
+fn subscribe_ack_text(ack: &impl serde::Serialize) -> serde_json::Value {
+    let ack = serde_json::to_value(ack).unwrap_or_default();
+    serde_json::json!({ "ack": ack })
+}
+
 fn json_value<T: serde::Serialize>(value: &T) -> Result<Value, ChannelError> {
     serde_json::to_value(value)
         .map(|json| Value::Json(json.to_string()))
@@ -1167,9 +1180,9 @@ impl ServerChannel for ModeAgentChannel {
                                 .lock()
                                 .unwrap()
                                 .insert(owner_for_pump.clone(), subscription_id.clone());
-                            let ack_json =
-                                serde_json::to_value(&subscription.ack).unwrap_or_default();
-                            let _ = ack_tx.send(Ok(ack_json));
+                            // 契约要求 `{ ack: … }`；裸 ack 会让 TS 侧 `result.ack` 为 undefined。
+                            let ack = subscribe_ack_text(&subscription.ack);
+                            let _ = ack_tx.send(Ok(ack));
                             loop {
                                 tokio::select! {
                                     _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
@@ -1201,7 +1214,7 @@ impl ServerChannel for ModeAgentChannel {
                         });
                     });
                     match ack_rx.await {
-                        Ok(Ok(ack)) => Ok(json_text(ack)),
+                        Ok(Ok(json)) => Ok(json_text(json)),
                         Ok(Err(message)) => Err(ChannelError::error(message)),
                         Err(_) => Err(ChannelError::error("subscribeConversationV4 aborted")),
                     }
@@ -1299,9 +1312,9 @@ impl ServerChannel for ModeAgentChannel {
                                 .lock()
                                 .unwrap()
                                 .insert(owner_for_pump.clone(), subscription_id.clone());
-                            let ack_json =
-                                serde_json::to_value(&subscription.ack).unwrap_or_default();
-                            let _ = ack_tx.send(Ok(ack_json));
+                            // 契约要求 `{ ack: … }`；裸 ack 会让 TS 侧 `result.ack` 为 undefined。
+                            let ack = subscribe_ack_text(&subscription.ack);
+                            let _ = ack_tx.send(Ok(ack));
                             loop {
                                 tokio::select! {
                                     _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
@@ -1333,7 +1346,7 @@ impl ServerChannel for ModeAgentChannel {
                         });
                     });
                     match ack_rx.await {
-                        Ok(Ok(ack)) => Ok(json_text(ack)),
+                        Ok(Ok(json)) => Ok(json_text(json)),
                         Ok(Err(message)) => Err(ChannelError::error(message)),
                         Err(_) => Err(ChannelError::error("subscribeSessionsIndexV4 aborted")),
                     }
@@ -1435,9 +1448,9 @@ impl ServerChannel for ModeAgentChannel {
                                 .lock()
                                 .unwrap()
                                 .insert(owner_for_pump.clone(), subscription_id.clone());
-                            let ack_json =
-                                serde_json::to_value(&subscription.ack).unwrap_or_default();
-                            let _ = ack_tx.send(Ok(ack_json));
+                            // 契约要求 `{ ack: … }`；裸 ack 会让 TS 侧 `result.ack` 为 undefined。
+                            let ack = subscribe_ack_text(&subscription.ack);
+                            let _ = ack_tx.send(Ok(ack));
                             loop {
                                 tokio::select! {
                                     _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
@@ -1469,7 +1482,7 @@ impl ServerChannel for ModeAgentChannel {
                         });
                     });
                     match ack_rx.await {
-                        Ok(Ok(ack)) => Ok(json_text(ack)),
+                        Ok(Ok(json)) => Ok(json_text(json)),
                         Ok(Err(message)) => Err(ChannelError::error(message)),
                         Err(_) => Err(ChannelError::error("subscribeWorkspaceConfigV4 aborted")),
                     }
@@ -2717,6 +2730,34 @@ type _WireSetMode = SessionSetModeParams;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：v4 subscribe 的 ACK 必须包在 `ack` 键下。
+    ///
+    /// TS 侧三个 subscribe 的响应都按 `z.object({ ack: … }).strict()` 校验、并按
+    /// `result.ack.subscriptionId` 取值。只回裸 ack 时渲染层拿到 `{subscriptionId:…}`，
+    /// `result.ack` 为 undefined，抛
+    /// `Cannot read properties of undefined (reading 'subscriptionId')`——
+    /// 任务列表与对话面板整块不可用（实测桌面端 0.0.144 复现）。
+    #[test]
+    fn subscribe_ack_is_wrapped_under_ack_key() {
+        let ack = serde_json::json!({
+            "subscriptionId": "sub-1",
+            "mode": "snapshot",
+            "logEpoch": "epoch-1"
+        });
+        let text = serde_json::to_string(&subscribe_ack_text(&ack)).expect("可序列化");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("可解析");
+        assert_eq!(
+            parsed["ack"]["subscriptionId"], "sub-1",
+            "ack 必须挂在 ack 键下，否则渲染层 result.ack 为 undefined：{text}"
+        );
+        assert_eq!(parsed["ack"]["logEpoch"], "epoch-1");
+        // 顶层不得直接暴露 subscriptionId（那正是此前的错误形状）。
+        assert!(
+            parsed.get("subscriptionId").is_none(),
+            "顶层不应直接是 ack 本体：{text}"
+        );
+    }
 
     #[test]
     fn create_session_options_maps_protocol_field_set() {
