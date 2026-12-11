@@ -6098,7 +6098,7 @@ const zhCN: Record<string, string> = {
   // 被控同意窗/指示浮层的 key 与文案与 desktop 侧 windowsContent.ts 字典保持一致（两端同文案）。
   "settings.remoteDesktop.title": "远程控制",
   "settings.remoteDesktop.sectionDescription":
-    "远程控制只对同一账号的设备开放：设备目录来自账号服务，连接经 Noise 端到端加密，不需要配对码，也不要求两台设备在同一局域网。",
+    "开启后本机作为被控 Host 上线：登录同一台远程控制服务的设备可直接发起连接，全程 Noise 端到端加密，无需配对码，也不要求两台设备在同一局域网。",
   "settings.remoteDesktop.enable": "允许被远程控制",
   "settings.remoteDesktop.statusEnabled":
     "已开启；同账号设备可发起远程桌面，远程工作区也走这条通道。",
@@ -6107,7 +6107,7 @@ const zhCN: Record<string, string> = {
   "settings.remoteDesktop.toggleFailed": "切换远程桌面失败",
   "settings.remoteDesktop.loadFailed": "读取远程桌面状态失败",
   "settings.remoteDesktop.securityHint":
-    "远程桌面走 Noise 端到端加密，账号服务只转发密文；授权来源是同一账号，进行中的会话会持续显示浮层且本机可随时结束。",
+    "远程桌面走 Noise 端到端加密，服务端只转发密文、看不到画面内容；授权依据是登录同一服务的账号，会话进行中本机会持续显示浮层，可随时结束。",
   "settings.remoteDesktop.encoderUnavailable":
     "未检测到可用的 H.264 编码器（硬件与系统软件编码均不可用）：远程桌面会话将无法出画面。",
   "settings.remoteDesktop.encoderSoftwareFallback":
@@ -6172,7 +6172,9 @@ const zhCN: Record<string, string> = {
   "modeAccount.remoteV3.description":
     "设备身份 + Noise 端到端加密；登录后本机作为被控 Host 上线，同账号设备通过加密通道连接。",
   "modeAccount.remoteV3.serverUrl": "服务地址",
-  "modeAccount.remoteV3.serverUrlPlaceholder": "https://remote.example.com",
+  "modeAccount.remoteV3.serverUrlPlaceholder": "https://remote.mymode.cloud",
+  "modeAccount.remoteV3.serverUrlHint":
+    "已预填内置服务地址，通常无需修改；使用自建服务时改成自己的地址。",
   "modeAccount.remoteV3.login": "使用 GitHub 登录",
   "modeAccount.remoteV3.githubOauthTitle":
     "已在浏览器打开 GitHub 授权页；点击 Authorize 后本页会自动完成登录",

@@ -6472,7 +6472,9 @@ const enUS: Record<string, string> = {
   "modeAccount.remoteV3.description":
     "Device identity + Noise end-to-end encryption. After sign-in this device becomes a controlled Host; same-account devices connect over the encrypted channel.",
   "modeAccount.remoteV3.serverUrl": "Server URL",
-  "modeAccount.remoteV3.serverUrlPlaceholder": "https://remote.example.com",
+  "modeAccount.remoteV3.serverUrlPlaceholder": "https://remote.mymode.cloud",
+  "modeAccount.remoteV3.serverUrlHint":
+    "Pre-filled with the built-in service. Usually no change needed; use your own URL for a self-hosted instance.",
   "modeAccount.remoteV3.login": "Sign in with GitHub",
   "modeAccount.remoteV3.githubOauthTitle":
     "GitHub authorization is open in your browser; click Authorize and this page signs in automatically",

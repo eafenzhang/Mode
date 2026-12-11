@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, Fingerprint, LoaderIcon, LogOut, Server, ShieldCheck } from "lucide-react";
 import type { RemoteV3GithubChallenge, RemoteV3HostState } from "@mode/shared";
-import { buildGithubDeviceAuthorizationUrl } from "@mode/shared";
+import { buildGithubDeviceAuthorizationUrl, DEFAULT_REMOTE_V3_SERVER_URL } from "@mode/shared";
 
 import { Button } from "@/ui-foundation/adapters/button.js";
 import { Input } from "@/ui-foundation/adapters/input.js";
@@ -30,7 +30,9 @@ export function RemoteV3AccountSection({ active }: { active: boolean }) {
   const { intl } = useModeIntl();
   const [state, setState] = useState<RemoteV3HostState | null>(null);
   const [challenge, setChallenge] = useState<RemoteV3GithubChallenge | null>(null);
-  const [serverUrl, setServerUrl] = useState("");
+  // 预填内置服务地址：用户不需要知道后端域名，开箱即可点「使用 GitHub 登录」。
+  // 已登录过的账号会由 `load()` 用真实 `serverUrl` 覆盖这一初值。
+  const [serverUrl, setServerUrl] = useState(DEFAULT_REMOTE_V3_SERVER_URL);
   const [busy, setBusy] = useState<"login" | "disconnect" | null>(null);
   const [error, setError] = useState("");
   const [available, setAvailable] = useState(true);
@@ -175,21 +177,34 @@ export function RemoteV3AccountSection({ active }: { active: boolean }) {
     <div className="mt-3 space-y-3" data-testid="mode-account-remote-v3-login">
       <div>
         <label
-          className="text-ui-xs text-foreground-subtle"
+          className="text-ui-xs font-medium text-foreground-subtle"
           htmlFor="mode-account-remote-v3-server"
         >
           {message("modeAccount.remoteV3.serverUrl")}
         </label>
-        <Input
-          id="mode-account-remote-v3-server"
-          className="mt-1"
-          value={serverUrl}
-          placeholder={message("modeAccount.remoteV3.serverUrlPlaceholder")}
-          autoComplete="off"
-          spellCheck={false}
-          disabled={busy !== null || pending !== null}
-          onChange={(event) => setServerUrl(event.target.value)}
-        />
+        <div className="relative mt-1">
+          {/* 地址框加 Server 图标：这一栏是「连哪台服务」，与下方的账号动作区分开。 */}
+          <Server
+            className="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-foreground-subtlest"
+            aria-hidden="true"
+          />
+          <Input
+            id="mode-account-remote-v3-server"
+            className="ps-9"
+            type="url"
+            inputMode="url"
+            value={serverUrl}
+            placeholder={message("modeAccount.remoteV3.serverUrlPlaceholder")}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy !== null || pending !== null}
+            onChange={(event) => setServerUrl(event.target.value)}
+          />
+        </div>
+        {/* 默认值可改但通常不用改：说明「已预填内置服务」，避免用户以为必须自己填。 */}
+        <p className="mt-1.5 text-ui-xs leading-4 text-foreground-subtlest">
+          {message("modeAccount.remoteV3.serverUrlHint")}
+        </p>
       </div>
       {pending ? (
         <div className="rounded-lg border border-border bg-background px-3 py-3">

@@ -2,6 +2,15 @@ import type { RemoteDesktopCodec, RemoteDesktopQuality } from "./remote-desktop.
 
 /** 远程控制 v3 Host 管理面（docs/specs/remote-control-v3.md）。 */
 
+/**
+ * 内置远程控制服务地址：登录表单直接用这个值预填，用户不必知道后端域名。
+ *
+ * 与 `DEFAULT_PUBLIC_RELAY_BASE_URL`（`relay.mymode.cloud`，被控端中继隧道）是
+ * **两个不同的服务**：这个是被控 Host 上线的账号/设备目录入口（Web 门户同源），
+ * 中继只是数据面。部署自有实例时用 `MODE_REMOTE_V3_URL` 覆写。
+ */
+export const DEFAULT_REMOTE_V3_SERVER_URL = "https://remote.mymode.cloud";
+
 export type RemoteV3Status = "unconfigured" | "connecting" | "online" | "reconnecting" | "error";
 
 export type RemoteV3PendingLogin =
