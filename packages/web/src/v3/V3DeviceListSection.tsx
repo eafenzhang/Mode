@@ -59,6 +59,11 @@ export function V3DeviceListSection(props: V3DeviceListSectionProps) {
                 <p className="truncate text-ui-base text-foreground">{host.name}</p>
                 <p className="text-ui-xs text-foreground-subtle">
                   {host.online ? "在线" : "离线"} · {host.role} · {host.platform}
+                  {/* 同名设备（重装/重登会产生新 deviceId，但名字都取自主机名）靠这段
+                      短 id 区分；此前行内只有名字与平台，两台 `Mode Host <主机名>`
+                      在列表里完全一样，看起来就像重复了一行。 */}
+                  {" · "}
+                  <span className="font-mono">{host.deviceId.slice(0, 8)}</span>
                   {host.addresses[0] ? ` · ${host.addresses[0]}` : ""}
                 </p>
               </div>

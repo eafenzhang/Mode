@@ -65,7 +65,10 @@ impl LanHostSupervisorHandle {
         let supervisor = LanHostSupervisor::new(
             handle,
             pairing,
-            ServerInfoConfig::from_env(),
+            ServerInfoConfig {
+                workspaces: collect_workspace_projection(),
+                ..ServerInfoConfig::from_env()
+            },
             ws_host,
             LAN_ACCESS_DEFAULT_PORT,
             Arc::new(persist_lan_access_enabled),
@@ -119,6 +122,81 @@ fn read_lan_access_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// 对端在「选择工作区」里可看到的本机目录。
+///
+/// 数据源与 Node 的 `collectLanAccessWorkspaces` 同一份事实：setting 的
+/// `lastWorkspaceSession`（本机最近打开的会话）与 `recentProjects`，去重后截断 20。
+///
+/// **不能走 `SettingsService::get()`**：它会用 `merge_persisted` 只保留 schema 认识的
+/// 顶层键，而 `lastWorkspaceSession` 与 `recentProjects` 都不在 Rust settings schema 里，
+/// 会被静默丢掉——那样这里永远只能拿到空列表（此前正是 cwd 兜底，对端会看到进程工作目录）。
+/// 所以直接读原始 JSON。
+fn collect_workspace_projection() -> Vec<mode_server::server_info::ServerRemoteWorkspaceInfo> {
+    let paths = settings_store::resolve_settings_paths(&settings_store::HomeEnv::from_process());
+    let raw = match std::fs::read_to_string(&paths.file) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    project_workspaces(&document)
+}
+
+/// `collect_workspace_projection` 的纯逻辑部分（便于单测，不碰文件系统）。
+fn project_workspaces(
+    document: &serde_json::Value,
+) -> Vec<mode_server::server_info::ServerRemoteWorkspaceInfo> {
+    use mode_server::server_info::ServerRemoteWorkspaceInfo;
+
+    let mut by_path: Vec<ServerRemoteWorkspaceInfo> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |value: Option<&serde_json::Value>| {
+        let Some(text) = value.and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            return;
+        }
+        let label = trimmed
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string();
+        by_path.push(ServerRemoteWorkspaceInfo {
+            path: trimmed.to_string(),
+            label: Some(label),
+            workspace_identity: None,
+        });
+    };
+
+    if let Some(sessions) = document
+        .get("lastWorkspaceSession")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in sessions {
+            // 只有本机工作区对外可见：远程会话的路径属于对端，暴露它没有意义
+            // （也与 Node 侧 `entry.kind !== "local"` 的过滤一致）。
+            if entry.get("kind").and_then(serde_json::Value::as_str) != Some("local") {
+                continue;
+            }
+            push(entry.get("workspacePath"));
+        }
+    }
+    if let Some(recent) = document
+        .get("recentProjects")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in recent {
+            push(Some(entry));
+        }
+    }
+    by_path.truncate(20);
+    by_path
+}
+
 /// 写 setting `lanAccessEnabled`。失败只记日志：开关是「尽力持久化」，
 /// 监听本身已经成功，不能因为写盘失败把结果翻成错误。
 fn persist_lan_access_enabled(enabled: bool) {
@@ -140,4 +218,53 @@ fn settings_service() -> settings_store::SettingsService {
         settings_store::resolve_settings_paths(&settings_store::HomeEnv::from_process()),
         std::env::current_dir().unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：workspaces 不能再用 cwd 兜底。
+    ///
+    /// 此前 `ServerInfoConfig::from_env()` 把进程工作目录（如 `D:\Mode`）当成唯一工作区
+    /// 下发给对端，别的设备连上来看到的是一个用户根本没打开过的目录。
+    /// 正确事实源是 setting 里的 `lastWorkspaceSession` / `recentProjects`。
+    #[test]
+    fn projects_local_workspaces_from_settings() {
+        let document = serde_json::json!({
+            "lastWorkspaceSession": [
+                { "kind": "local", "workspacePath": "D:\\work\\demo" },
+                { "kind": "remote", "workspacePath": "/remote/only" },
+                { "kind": "local", "workspacePath": "D:\\work\\demo" }
+            ],
+            "recentProjects": ["D:\\work\\other", "D:\\work\\demo"]
+        });
+        let items = project_workspaces(&document);
+        let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["D:\\work\\demo", "D:\\work\\other"],
+            "本机工作区去重、远程会话不暴露、顺序按会话优先"
+        );
+        assert_eq!(items[0].label.as_deref(), Some("demo"));
+        assert_eq!(items[1].label.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn empty_settings_project_to_no_workspaces() {
+        // 没有历史时回空列表，而不是退回 cwd。
+        assert!(project_workspaces(&serde_json::json!({})).is_empty());
+        assert!(project_workspaces(&serde_json::json!({
+            "lastWorkspaceSession": [],
+            "recentProjects": []
+        }))
+        .is_empty());
+    }
+
+    #[test]
+    fn projection_caps_at_twenty() {
+        let many: Vec<String> = (0..30).map(|i| format!("D:\\ws{i}")).collect();
+        let document = serde_json::json!({ "recentProjects": many });
+        assert_eq!(project_workspaces(&document).len(), 20);
+    }
 }
