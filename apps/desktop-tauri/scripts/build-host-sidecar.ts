@@ -282,8 +282,41 @@ function parseStageVariant(argv: string[]): ShipVariant | null {
  * 用户机器上的那一份；只验 bundle 等于没验剪枝）。
  */
 /**
- * 随包 agent 的完整 glm 目录。缺失时调用 desktop 的 prepare 脚本构建
- * （mode.cjs + 官方插件 + bundled-skills，与 Electron 包同一份产物）。
+ * 已 stage 的 `mode-agent[.exe]` 是否落后于 `target/<profile>/agent-server[.exe]`。
+ *
+ * 为什么需要：`ensureAgentBundleDir` 原先只判「文件存在」，改了 Rust agent 代码后
+ * `--stage` 会**静默沿用旧二进制**——打出来的包里跑的是老逻辑，而本地验证/真机表现
+ * 与源码对不上（实测踩到：`plugins_seed` 已实现、二进制还是前一天构建的）。
+ * 这里按 mtime 比较：源更新则视为落后，触发 `prepare:agent-bundle` 重新 stage。
+ *
+ * 源不存在时返回 false：没见过 `target` 产物的环境（干净检出/CI 只跑打包输入）
+ * 不该因此强制重建——那种情况下 stage 集就是唯一事实源。
+ */
+function isAgentBundleStale(glmDir: string): boolean {
+  const candidates = ["agent-server", "agent-server.exe"];
+  // 与 M2 口径一致：本地默认 target/<profile> 直接在 target 下（不按三元组分目录）。
+  const profiles = ["release", "debug"];
+  let newestSource = 0;
+  for (const name of candidates) {
+    for (const profile of profiles) {
+      const source = join(repoRoot, "target", profile, name);
+      if (existsSync(source)) {
+        newestSource = Math.max(newestSource, statSync(source).mtimeMs);
+      }
+    }
+  }
+  if (newestSource === 0) return false;
+  const staged = ["mode-agent", "mode-agent.exe"]
+    .map((name) => join(glmDir, name))
+    .filter((path) => existsSync(path))
+    .map((path) => statSync(path).mtimeMs);
+  if (staged.length === 0) return true;
+  return Math.max(...staged) < newestSource;
+}
+
+/**
+ * 随包 agent 的完整 glm 目录。缺失（或落后于 target 新构建）时调用 desktop 的
+ * prepare 脚本构建（mode.cjs + 官方插件 + bundled-skills，与 Electron 包同一份产物）。
  * 发运集必须带上它，否则 Tauri 安装后无法发送任务（v0.0.57 验收缺陷）。
  */
 function ensureAgentBundleDir(): string {
@@ -295,9 +328,15 @@ function ensureAgentBundleDir(): string {
   const required = [
     join(glmDir, "packages", "bundled-skills", "skills", "dynamic-workflows", "SKILL.md"),
   ];
-  if (nativePresent && required.every((path) => existsSync(path))) return glmDir;
+  if (nativePresent && required.every((path) => existsSync(path)) && !isAgentBundleStale(glmDir)) {
+    return glmDir;
+  }
 
-  console.log("[host-sidecar] 随包 agent 未就绪，执行 prepare:agent-bundle ...");
+  console.log(
+    nativePresent
+      ? "[host-sidecar] 随包 agent 落后于 target 下的新构建，执行 prepare:agent-bundle ..."
+      : "[host-sidecar] 随包 agent 未就绪，执行 prepare:agent-bundle ...",
+  );
   const result = spawnSync(
     process.platform === "win32" ? "pnpm.cmd" : "pnpm",
     ["--filter", "@mode/desktop", "prepare:agent-bundle"],
