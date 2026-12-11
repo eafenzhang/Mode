@@ -77,8 +77,11 @@ fn main() {
         // 「不要自己起监听」。构造失败就让 Node 继续拥有监听（回退到翻转前语义），
         // 这是唯一不会两头空的组合——壳内没实现 + Node 也不监听，等于功能消失。
         let data_root_early = mode_tauri::host::resolve_data_root(&handle);
-        let lan_host =
-            mode_tauri::lan_host::LanHostSupervisorHandle::from_data_root(&data_root_early);
+        let product_version = handle.package_info().version.to_string();
+        let lan_host = mode_tauri::lan_host::LanHostSupervisorHandle::from_data_root(
+            &data_root_early,
+            &product_version,
+        );
         mode_tauri::host::set_lan_host_inprocess(lan_host.is_some());
         if lan_host.is_none() {
             eprintln!(

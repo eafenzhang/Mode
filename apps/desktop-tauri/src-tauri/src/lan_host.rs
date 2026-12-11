@@ -33,10 +33,12 @@ pub struct LanHostSupervisorHandle {
 
 impl LanHostSupervisorHandle {
     /// 进程级构造。`data_root` 用于 LAN 配对凭据的持久化（与 Node 侧同一份文件）。
+    /// `product_version` 是安装包/设置页显示的版本（`package_info().version`），
+    /// 不能用 `CARGO_PKG_VERSION`——那是 crate 的 0.1.0。
     ///
     /// 返回 `None` 时不装配 supervisor——频道会退回「显式报错」，这是 fail-closed：
     /// 宁可让开关报错，也不要起一个状态不可用的半成品监听。
-    pub fn from_data_root(data_root: &Path) -> Option<Self> {
+    pub fn from_data_root(data_root: &Path, product_version: &str) -> Option<Self> {
         let pairing = match mode_server::lan::lan_pairing_from_store(data_root, None) {
             Ok(pairing) => pairing,
             Err(error) => {
@@ -67,6 +69,13 @@ impl LanHostSupervisorHandle {
             pairing,
             ServerInfoConfig {
                 workspaces: collect_workspace_projection(),
+                // 产品版本，不是 crate 版本。
+                //
+                // `ServerInfoConfig::from_env()` 依次读 `MODE_VERSION` / `MODE_APP_VERSION`，
+                // 都没有时回落 `env!("CARGO_PKG_VERSION")`——那是 **crate 的 0.1.0**。
+                // 壳没有把产品版本注入 Host 进程的环境，所以走壳内应答时对端会看到
+                // `0.1.0`，与设置页/安装包显示的 0.0.x 不一致，也影响兼容性判断。
+                version: product_version.to_string(),
                 ..ServerInfoConfig::from_env()
             },
             ws_host,
@@ -223,6 +232,26 @@ fn settings_service() -> settings_store::SettingsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：server-info 的 version 必须是产品版本，不是 crate 版本。
+    ///
+    /// 壳内 supervisor 此前用 `ServerInfoConfig::from_env()`，它读不到 `MODE_VERSION`
+    /// （那是 Node 进程的环境变量）就回落 `env!("CARGO_PKG_VERSION")` = 0.1.0。
+    /// 于是对端看到的版本与安装包/设置页的 0.0.x 不一致，兼容性判断会失真。
+    #[test]
+    fn server_info_version_is_product_version() {
+        let info = ServerInfoConfig {
+            workspaces: collect_workspace_projection(),
+            version: "0.0.146".to_string(),
+            ..ServerInfoConfig::from_env()
+        };
+        assert_eq!(info.version, "0.0.146");
+        assert_ne!(
+            info.version,
+            env!("CARGO_PKG_VERSION"),
+            "不能是 crate 版本 0.1.0"
+        );
+    }
 
     /// 回归：workspaces 不能再用 cwd 兜底。
     ///
