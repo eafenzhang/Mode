@@ -9,7 +9,7 @@
 // 用法：
 //   node scripts/p2-mode-rename.mjs --stage env --dry
 //   node scripts/p2-mode-rename.mjs --stage env
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");

@@ -8,7 +8,6 @@ import {
   MODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV,
 } from "@mode/services/node";
 import { IModeAgentService } from "@mode/services";
-import { readExternalEnvVar } from "@mode/shared";
 import { MODE_VERSION } from "@mode/shared";
 import { createCoreHttpServer } from "./http.js";
 import { installParentDisconnectHandler } from "./parentDisconnect.js";

@@ -11,7 +11,6 @@ import { TID_APP_HEADER } from "@mode/shared";
 // 保活：workspace tab 真正关闭时，按 workspaceKey 回收 side pane terminal 的常驻 PTY/xterm。
 // 对称下侧 Terminal.tsx 的 openWorkspaceKeys 回收。
 import { sidePaneTerminalSessionRegistry } from "@/terminal/sidePaneTerminalSessionRegistry.js";
-import { V4ChatPane } from "@/v4/V4ChatPane.js";
 import { V4WorkspaceChatArea } from "@/v4/V4WorkspaceChatArea.js";
 import {
   V4SplitPaneEntryProvider,
@@ -67,7 +66,6 @@ import {
 } from "@/app-shell/workspaceShellWindowChrome.js";
 import { cn } from "@/components/lib/utils.js";
 import { resolveTopOverlayClearancePaddingClass } from "@/lib/topOverlayClearance.js";
-import { Button } from "@/ui-foundation/adapters/button.js";
 import { ResizablePanel, ResizablePanelGroup } from "@/ui-foundation/adapters/resizable.js";
 import { toast } from "@/ui-foundation/adapters/toast.js";
 import { getGitDirtyFileCount } from "@/git-branch-switcher/display.js";

@@ -41,8 +41,6 @@ import { cn } from "@/components/lib/utils.js";
 
 type ElementProps = Record<string, unknown>;
 
-const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
-
 export { DropdownMenuGroup, DropdownMenuContent };
 export { type DropdownMenuContentProps } from "./dropdownMenuContent.js";
 

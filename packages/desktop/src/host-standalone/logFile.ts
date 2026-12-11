@@ -12,7 +12,6 @@
 import { appendFile, mkdir, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-import { MODE_DATA_ROOT_DIR_NAME } from "./dataRoot.js";
 
 /** 日志目录：`<dataRoot>/v2/logs`（storageCatalog 的 logs 域同一位置）。 */
 export function hostLogDir(dataRoot: string): string {
