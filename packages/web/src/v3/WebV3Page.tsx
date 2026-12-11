@@ -25,6 +25,8 @@ import { deleteWebProfile } from "@mode/remote-core/web";
 import { listStoredV3Accounts, V3_SERVER_URL_KEY } from "./storedProfile.js";
 import { openGitHubAuthorization } from "./githubAuthorizationPopup.js";
 import { useV3FocusRefresh } from "./useV3FocusRefresh.js";
+import { useV3DeviceActions } from "./useV3DeviceActions.js";
+import { V3DeviceListSection } from "./V3DeviceListSection.js";
 
 const credentialStore = createWebCredentialStore();
 
@@ -194,6 +196,19 @@ export function WebV3Page() {
     }
   };
 
+  // 设备目录维护（改名/删除）抽在 useV3DeviceActions：本文件已接近 max-lines 上限，
+  // 而且这两个动作各自都是「确认 → 调用 → 就地合并」三步。
+  const {
+    busy: deviceBusy,
+    error: deviceError,
+    renameHost,
+    deleteHost,
+  } = useV3DeviceActions({ client, onHostsChange: setHosts });
+  // 页面级 busy 与设备动作 busy 合并：任一动作在途时所有按钮都该禁用，
+  // 否则用户能在改名请求返回前再点删除。
+  const anyBusy = busy || deviceBusy;
+  const anyError = error || deviceError;
+
   /** 进入远程桌面：先建 Control/Noise 连接，再交给会话面发起（同意窗在 Host 本机）。 */
   const enterDesktop = async (host: WebDeviceSummary): Promise<void> => {
     const active = await client?.getProfile();
@@ -304,7 +319,7 @@ export function WebV3Page() {
               placeholder="https://remote.example.com"
               autoComplete="off"
               spellCheck={false}
-              disabled={busy || Boolean(profile)}
+              disabled={anyBusy || Boolean(profile)}
               onChange={(event) => setServerUrl(event.target.value)}
             />
             {profile ? (
@@ -319,7 +334,7 @@ export function WebV3Page() {
               <button
                 type="button"
                 className="w-full rounded-lg bg-primary px-3 py-2 text-ui-base text-primary-foreground disabled:opacity-50 sm:w-auto"
-                disabled={busy || !client || !serverUrl.trim()}
+                disabled={anyBusy || !client || !serverUrl.trim()}
                 onClick={() => void beginLogin()}
               >
                 使用 GitHub 登录
@@ -330,7 +345,7 @@ export function WebV3Page() {
           {!profile ? (
             <SavedV3Accounts
               accounts={accounts}
-              disabled={busy}
+              disabled={anyBusy}
               onUse={(url) => {
                 localStorage.setItem(V3_SERVER_URL_KEY, url);
                 setServerUrl(url);
@@ -357,76 +372,22 @@ export function WebV3Page() {
             </div>
           ) : null}
 
-          {error ? <p className="text-ui-base text-destructive">{error}</p> : null}
+          {anyError ? <p className="text-ui-base text-destructive">{anyError}</p> : null}
         </section>
 
         {profile ? (
-          <section className="space-y-3 rounded-xl border border-border bg-card p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-ui-base text-foreground">本机 Web 设备</p>
-                <p className="text-ui-xs text-foreground-subtle">{profile.deviceId}</p>
-              </div>
-              <button
-                type="button"
-                className="rounded-lg border border-border px-3 py-1.5 text-ui-sm hover:bg-surface-hover"
-                onClick={() => void refreshHosts()}
-              >
-                刷新设备
-              </button>
-            </div>
-            {hosts.length === 0 ? (
-              <p className="text-ui-base text-foreground-subtle">同账号下没有其他在线 Host。</p>
-            ) : (
-              <ul className="space-y-2">
-                {hosts.map((host) => (
-                  <li
-                    key={host.deviceId}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate text-ui-base text-foreground">{host.name}</p>
-                      <p className="text-ui-xs text-foreground-subtle">
-                        {host.online ? "在线" : "离线"} · {host.role} · {host.platform}
-                        {host.addresses[0] ? ` · ${host.addresses[0]}` : ""}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        className="rounded-lg bg-primary px-3 py-1.5 text-ui-sm text-primary-foreground hover:opacity-90 disabled:opacity-50"
-                        disabled={busy || !host.online}
-                        onClick={() => void enterDesktop(host)}
-                      >
-                        进入桌面
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded-lg border border-border px-3 py-1.5 text-ui-sm hover:bg-surface-hover disabled:opacity-50"
-                        disabled={busy || !host.online}
-                        onClick={() => void testConnection(host)}
-                      >
-                        加密 RPC
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded-lg border border-border px-3 py-1.5 text-ui-sm hover:bg-surface-hover disabled:opacity-50"
-                        disabled={busy || !host.online}
-                        onClick={() => void testWorkspace(host)}
-                      >
-                        工作区隧道
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {testResult ? (
-              <pre className="max-h-64 overflow-auto rounded-lg bg-background p-3 text-ui-xs text-foreground-subtle">
-                {testResult}
-              </pre>
-            ) : null}
-          </section>
+          <V3DeviceListSection
+            selfDeviceId={profile.deviceId}
+            hosts={hosts}
+            busy={anyBusy}
+            testResult={testResult}
+            onRefresh={() => void refreshHosts()}
+            onEnterDesktop={(host) => void enterDesktop(host)}
+            onTestConnection={(host) => void testConnection(host)}
+            onTestWorkspace={(host) => void testWorkspace(host)}
+            onRename={(host) => void renameHost(host)}
+            onDelete={(host) => void deleteHost(host)}
+          />
         ) : null}
       </div>
     </div>

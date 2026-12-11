@@ -212,3 +212,68 @@ test("owner 撤销设备后设备凭证与授权关系全部失效", async () =>
     );
   });
 });
+
+test("owner 可重命名设备，且只改展示名", async () => {
+  await withServer(async (server) => {
+    const alice = await login(server, "github-alice");
+    const host = descriptor(HOST_ID, "host", "Alice Host");
+    const hostCredentials = await register(server, alice, host);
+
+    const renamed = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      method: "PATCH",
+      token: alice,
+      body: { name: "工作室 Mac" },
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.body.device.name, "工作室 Mac");
+    // identityKey 不能因为改名而变——它绑着 E2EE 信任锚。
+    assert.equal(renamed.body.device.identityKey, host.identityKey);
+
+    // GET /devices/:id 走 requireDevice（只认设备凭证），所以用该设备自己的 token 复核。
+    const detail = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      token: hostCredentials.accessToken,
+    });
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.device.name, "工作室 Mac");
+  });
+});
+
+test("重命名校验名称长度，空名与超长名都被拒", async () => {
+  await withServer(async (server) => {
+    const alice = await login(server, "github-alice");
+    await register(server, alice, descriptor(HOST_ID, "host", "Alice Host"));
+
+    const empty = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      method: "PATCH",
+      token: alice,
+      body: { name: "   " },
+    });
+    assert.equal(empty.status, 422);
+
+    const tooLong = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      method: "PATCH",
+      token: alice,
+      body: { name: "x".repeat(65) },
+    });
+    assert.equal(tooLong.status, 422);
+  });
+});
+
+test("设备凭证只能重命名自己，不能改同账号其他设备", async () => {
+  await withServer(async (server) => {
+    const alice = await login(server, "github-alice");
+    await register(server, alice, descriptor(HOST_ID, "host", "Alice Host"));
+    const clientCredentials = await register(
+      server,
+      alice,
+      descriptor(CLIENT_ID, "client", "Alice Client"),
+    );
+
+    const forbidden = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      method: "PATCH",
+      token: clientCredentials.accessToken,
+      body: { name: "被改了" },
+    });
+    assert.equal(forbidden.status, 403);
+  });
+});

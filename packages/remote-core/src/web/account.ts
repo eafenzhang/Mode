@@ -138,6 +138,67 @@ export class WebAccountClient {
     }
   }
 
+  /**
+   * 重命名账号内任意设备（`PATCH /api/v1/devices/:id`）。
+   *
+   * 授权与 DELETE 同口径：同账号 Web 会话可改账号内任意设备，设备凭证只能改自己。
+   * 只改展示名，不影响 identity_key / 凭据 / membership，因此不会断已有授权关系
+   * 或进行中的会话。只回 `{ deviceId, name }`，由调用方合并进已有条目——
+   * 这里凭空构造 `WebDeviceSummary` 会把 `identityKey` / `online` / `addresses` 填成假值。
+   */
+  async renameDevice(deviceId: string, name: string): Promise<{ deviceId: string; name: string }> {
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    const profile = await this.ensureProfile();
+    if (!profile.accessToken) throw new Error("Web 设备尚未登录");
+    const trimmed = name.trim();
+    // 与设备注册/服务端的 name 约束保持一致（非空、至多 64 字符），
+    // 先在本地挡掉可以省一次往返、也能给出即时反馈。
+    if (trimmed.length === 0 || trimmed.length > 64) {
+      throw new Error("名称必须是 1-64 个字符");
+    }
+    const response = await fetchImpl(
+      `${profile.serverUrl}/api/v1/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${profile.accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ name: trimmed }),
+      },
+    );
+    const body = await readWebJson(response);
+    if (!response.ok) {
+      throw new WebApiError(response.status, readWebError(body, "重命名设备失败"));
+    }
+    const device = (body as { device?: { deviceId?: unknown; name?: unknown } }).device;
+    const renamedName = typeof device?.name === "string" ? device.name : trimmed;
+    return { deviceId, name: renamedName };
+  }
+
+  /**
+   * 撤销设备（`DELETE /api/v1/devices/:id`）。
+   *
+   * 服务端是软删除（`revoked_at`）并断开该设备的在线连接：被撤销的设备凭据随即失效，
+   * 需要重新登录才能再注册。因此 UI 必须先让用户确认，不要在点击时静默执行。
+   */
+  async deleteDevice(deviceId: string): Promise<void> {
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    const profile = await this.ensureProfile();
+    if (!profile.accessToken) throw new Error("Web 设备尚未登录");
+    const response = await fetchImpl(
+      `${profile.serverUrl}/api/v1/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${profile.accessToken}` },
+      },
+    );
+    if (!response.ok) {
+      const body = await readWebJson(response);
+      throw new WebApiError(response.status, readWebError(body, "删除设备失败"));
+    }
+  }
+
   async refreshTokens(): Promise<WebDeviceProfile> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const next = await this.refresh(await this.ensureProfile(), fetchImpl);

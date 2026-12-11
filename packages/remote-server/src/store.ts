@@ -198,9 +198,12 @@ export class CloudStore {
     return row ?? null;
   }
   listPeerDevices(deviceId: string): DeviceRow[] {
+    // `DISTINCT` 不是可有可无：这条 JOIN 会为**每一条**命中的 membership 产出一行。
+    // 同一对设备可能留下多条记录（配对重放、双向注册、历史未撤销行），
+    // 于是同一台 Host 在设备列表里出现两次——Web `/v3` 直接 map 出来就是重复卡片。
     return this.db
       .prepare(
-        `SELECT d.* FROM devices d
+        `SELECT DISTINCT d.* FROM devices d
          JOIN memberships m ON (m.host_device_id = d.id OR m.client_device_id = d.id)
          WHERE (m.host_device_id = ? OR m.client_device_id = ?)
            AND d.id <> ? AND m.revoked_at IS NULL AND d.revoked_at IS NULL
@@ -294,6 +297,21 @@ export class CloudStore {
 
   revokeDevice(deviceId: string): void {
     this.transaction(() => this.revokeDeviceRows(deviceId));
+  }
+
+  /**
+   * 改设备展示名。只影响 `name`（目录里给人看的标签），不动 identity_key、
+   * 凭据与 membership——所以不会断已有的授权关系或正在进行的会话。
+   *
+   * 返回改后的行供调用方回包；设备不存在/已撤销时返回 null（由 API 层转 404）。
+   */
+  renameDevice(deviceId: string, name: string): { id: string; name: string } | null {
+    const device = this.findDevice(deviceId);
+    if (!device || device.revoked_at !== null) {
+      return null;
+    }
+    this.db.prepare("UPDATE devices SET name = ? WHERE id = ?").run(name, deviceId);
+    return { id: deviceId, name };
   }
 
   private revokeDeviceRows(deviceId: string): void {

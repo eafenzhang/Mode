@@ -213,6 +213,30 @@ async function route(
       sendJson(res, 200, { ok: true });
       return;
     }
+    // 重命名：只改展示名。授权与 DELETE 同口径——同账号 Web 会话可改账号内任意设备，
+    // 设备凭证只能改自己。不断授权关系，所以不需要 gateway.closeDevice。
+    if (method === "PATCH") {
+      const auth = requireAuth(deps, req);
+      const target = deps.store.findDevice(targetId);
+      if (!target || target.revoked_at !== null)
+        throw new ApiError(404, "device_not_found", "设备不存在");
+      if (auth.kind === "web") {
+        if (target.account_id !== auth.accountId)
+          throw new ApiError(403, "forbidden", "无权重命名该设备");
+      } else if (auth.device.id !== target.id) {
+        throw new ApiError(403, "forbidden", "设备只能重命名自己");
+      }
+      const body = await readJson(req);
+      const name = requireString(body, "name").trim();
+      // 与设备注册时的 name 约束保持一致（非空、至多 64 字符）。
+      if (name.length === 0 || name.length > 64) {
+        throw new ApiError(422, "invalid_message", "name 必须是 1-64 个字符");
+      }
+      const renamed = deps.store.renameDevice(target.id, name);
+      if (!renamed) throw new ApiError(404, "device_not_found", "设备不存在");
+      sendJson(res, 200, { device: descriptorOf({ ...target, name }) });
+      return;
+    }
   }
 
   if (method === "GET" && path === "/api/v1/memberships") {
