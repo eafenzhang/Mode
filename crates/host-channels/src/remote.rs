@@ -546,7 +546,12 @@ struct ConnectParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+// 为什么必须加 `rename_all_fields`：`rename_all` 作用在内部标记枚举上只重命名**变体名**
+// （`Ssh`→`ssh`、`V3`→`v3`），不重命名字段。只写 `rename_all` 时 serde 仍按 Rust 字段名
+// 期望 `device_id`，而 renderer 发的是 `deviceId`——表现为连远程设备时报
+// `invalid connect arguments: missing field device_id`（v3 必犯），
+// 且 `privateKeyPath` / `serverId` 会被静默丢弃。正确写法见 `window_controller.rs` 的同类枚举。
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum TargetParams {
     Ssh {
         host: String,
@@ -789,4 +794,75 @@ fn detach_session_attachments(
         }
     }
     detached
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_connect(json: serde_json::Value) -> Result<ConnectParams, String> {
+        serde_json::from_value::<ConnectParams>(json).map_err(|error| error.to_string())
+    }
+
+    /// 回归：`connect` 的 target 是 `#[serde(tag = "kind")]` 的内部标记枚举。
+    /// 只写 `rename_all` 时它只重命名变体名，字段仍按 snake_case 期待——
+    /// v3 连接会报 `missing field device_id`（renderer 发的是 deviceId），
+    /// 且 `privateKeyPath` / `serverId` 被静默丢弃。这条锁住 camelCase 契约。
+    #[test]
+    fn connect_target_accepts_camel_case_fields() {
+        let v3 = parse_connect(serde_json::json!({
+            "target": { "kind": "v3", "deviceId": "device-abc", "deviceName": "Studio" }
+        }))
+        .expect("v3 target with deviceId must deserialize");
+        match v3.target {
+            TargetParams::V3 { device_id } => assert_eq!(device_id, "device-abc"),
+            other => panic!("expected v3, got {other:?}"),
+        }
+
+        let ssh = parse_connect(serde_json::json!({
+            "target": {
+                "kind": "ssh",
+                "host": "h",
+                "username": "u",
+                "privateKeyPath": "/k"
+            }
+        }))
+        .expect("ssh target with privateKeyPath must deserialize");
+        match ssh.target {
+            TargetParams::Ssh { private_key_path, .. } => {
+                assert_eq!(private_key_path.as_deref(), Some("/k"), "privateKeyPath 不能被丢弃");
+            }
+            other => panic!("expected ssh, got {other:?}"),
+        }
+
+        let lan = parse_connect(serde_json::json!({
+            "target": { "kind": "lan", "host": "127.0.0.1", "port": 45880, "serverId": "s1" }
+        }))
+        .expect("lan target with serverId must deserialize");
+        match lan.target {
+            TargetParams::Lan { server_id, .. } => {
+                assert_eq!(server_id.as_deref(), Some("s1"), "serverId 不能被丢弃");
+            }
+            other => panic!("expected lan, got {other:?}"),
+        }
+    }
+
+    /// 嵌套在 `ConnectParams` 里的工作区字段同样必须是 camelCase；
+    /// 这两个字段是「连上再选工作区」后重连直达的载体。
+    #[test]
+    fn connect_params_accept_workspace_fields() {
+        let params = parse_connect(serde_json::json!({
+            "target": { "kind": "v3", "deviceId": "device-abc" },
+            "workspacePath": r"D:\work\demo",
+            "workspaceIdentity": "remote:lan:127.0.0.1:45880:/w",
+            "requestId": "req-1"
+        }))
+        .expect("workspace fields must deserialize");
+        assert_eq!(params.workspace_path.as_deref(), Some(r"D:\work\demo"));
+        assert_eq!(
+            params.workspace_identity.as_deref(),
+            Some("remote:lan:127.0.0.1:45880:/w")
+        );
+        assert_eq!(params.request_id.as_deref(), Some("req-1"));
+    }
 }
