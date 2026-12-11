@@ -16,23 +16,23 @@
 - **建议**：把 Task 7 的盘点对象改成上面四项；`packages/services/test` 只保留「不适用」的
   判定记录，不再逐文件转写。
 
-## `packages/services/test` 分类（73 个文件）
+## `packages/services/test` 分类（80 个文件）
 
 | 域 | 数量 | 判定 | 理由 |
 | --- | --- | --- | --- |
-| `bot-*` | 34 | 不适用 | IM bot 业务；M2 不含 bot 宿主（M3） |
+| `bot-*` | 38 | 不适用 | IM bot 业务；M2 不含 bot 宿主（M3） |
 | `cua-*` | 8 | 不适用 | 电脑控制独立线 |
-| `dataRoot*` / `dataBaseDir*` / `data-root-*` | 6 | 不适用 | 存储路径/迁移；归 Host（M3） |
+| `dataRoot*` / `dataBaseDir*` / `data-root-*` | 7 | 不适用 | 存储路径/迁移；归 Host（M3） |
 | `plugin-*` / `official-plugin-attribution` | 5 | 不适用 | 插件市场（M3） |
 | `provider*` / `orcarouter*` / `remoteModelCatalog` / `retiredZhipu*` / `modelSelection*` | 10 | 不适用 | provider 配置层；Rust 侧目前只有脚本化 fake（DR-T5-2） |
 | `automationRuntime*` | 1 | 不适用 | Automation 调度/派发链；归 Host（Tauri 单进程），不是 stdio 运行时事件面 |
-| `conversationMirror*` / `importedClaudeRecovery` / `nonCliAcpRetirement` / `conversation-typing-bubble` | 4 | 转不动（登记原因） | 镜像/会话存储/宿主层；不是 stdio 运行时事件面 |
-| `credential-service` / `wecom-registration` / `weixin-provider-self-id` / `windowsCuaDevRootContract` / `settings-user-nickname` | 5 | 不适用 | 凭据 / 通道注册 / CUA 根 / 设置归一化 |
+| `conversationMirror*` / `importedClaudeRecovery` / `nonCliAcpRetirement` / `conversation-typing-bubble` / `mode-stdio-transport-bad-frame` | 5 | 转不动（登记原因） | 镜像/会话存储/宿主层，或 stdio 传输在 TS 侧的解析兜底；不是 Rust 可对拍的事件面 |
+| `credential-service` / `wecom-registration` / `weixin-provider-self-id` / `windowsCuaDevRootContract` / `settings-user-nickname` / `setting-retired-provider-family-domain` | 6 | 不适用 | 凭据 / 通道注册 / CUA 根 / 设置归一化 |
 
 <details>
 <summary>逐文件清单</summary>
 
-- **bot（34）**：`bot-attachment-cache-retention`、`bot-change-summary-kinds`、
+- **bot（38）**：`bot-attachment-cache-retention`、`bot-change-summary-kinds`、
   `bot-config-mutation`、`bot-config-schema`、`bot-conversation-session`、`bot-delivery-mode`、
   `bot-dingtalk`、`bot-group-chat`、`bot-group-history-store`、`bot-group-permission-service`、
   `bot-group-prompt`、`bot-heartbeat`、`bot-inbound-context`、`bot-inbound-dedupe`、
@@ -45,7 +45,7 @@
 - **cua（8）**：`cua-enablement`、`cua-helper-admission`、`cua-helper-stdio-relay`、
   `cua-overview-attribution`、`cua-permission-observation-gate`、`cua-plugin-distribution`、
   `cua-raw-input`、`cua-rd-media`
-- **data（6）**：`dataBaseDirDefault`、`dataBaseDirEnvLock`、`data-root-host-drill`、
+- **data（7）**：`dataBaseDirDefault`、`dataBaseDirEnvLock`、`data-root-host-drill`、
   `dataRootInitializer`、`dataRootMigration`、`dataRootOwnership`
 - **plugin（5）**：`plugin-description-translation`、`plugin-detail-components-state`、
   `plugin-marketplace-defaults`、`plugin-marketplace-id-compat`、`official-plugin-attribution`
@@ -54,10 +54,10 @@
   `retiredZhipuProviderMigration`、`orcarouter.live`、`orcarouter`、`orcarouterProviderOverlay`、
   `modelSelectionSaveDefault`
 - **automation（1）**：`automationRuntime`
-- **host/转不动（4）**：`conversationMirrorService`、`importedClaudeRecovery`、
-  `nonCliAcpRetirement`、`conversation-typing-bubble`
-- **misc（5）**：`credential-service`、`wecom-registration`、`weixin-provider-self-id`、
-  `windowsCuaDevRootContract`、`settings-user-nickname`
+- **host/转不动（5）**：`conversationMirrorService`、`importedClaudeRecovery`、
+  `nonCliAcpRetirement`、`conversation-typing-bubble`、`mode-stdio-transport-bad-frame`
+- **misc（6）**：`credential-service`、`wecom-registration`、`weixin-provider-self-id`、
+  `windowsCuaDevRootContract`、`settings-user-nickname`、`setting-retired-provider-family-domain`
 
 </details>
 

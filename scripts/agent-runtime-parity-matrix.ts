@@ -80,6 +80,9 @@ const RULES: readonly ClassificationRule[] = [
       "importedClaudeRecovery.test.ts",
       "nonCliAcpRetirement.test.ts",
       "conversation-typing-bubble.test.ts",
+      // stdio 传输在 TS 侧的解析兜底（单帧坏掉只丢弃该帧）；Rust 侧协议帧由
+      // agent-protocol 的夹具覆盖，这一层没有可对拍的等价事件面。
+      "mode-stdio-transport-bad-frame.test.ts",
     ]),
   },
   {
@@ -92,6 +95,7 @@ const RULES: readonly ClassificationRule[] = [
       "weixin-provider-self-id.test.ts",
       "windowsCuaDevRootContract.test.ts",
       "settings-user-nickname.test.ts",
+      "setting-retired-provider-family-domain.test.ts",
     ]),
   },
 ];
