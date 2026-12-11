@@ -29,7 +29,7 @@ use host_channels::{
     ORCAROUTER_CHANNEL,
     PROVIDER_SETTINGS_CHANNEL,
     PLUGIN_MANAGEMENT_CHANNEL,
-    GIT_CHECKPOINT_CHANNEL, HOOKS_CHANNEL, LAN_ACCESS_CHANNEL, MCP_SYNC_CHANNEL,
+    GIT_CHECKPOINT_CHANNEL, HOOKS_CHANNEL, MCP_SYNC_CHANNEL,
     MEDIA_PREVIEW_CHANNEL,
     MEMORY_CHANNEL, MODE_AGENT_CHANNEL, MODE_TASK_CHANNEL, PLUGIN_SYNC_CHANNEL, SETTING_CHANNEL,
     SETTINGS_SYNC_CHANNEL, SKILLS_CHANNEL, SKILL_SYNC_CHANNEL, SUBAGENTS_CHANNEL, SYSTEM_CHANNEL,
@@ -106,7 +106,13 @@ fn is_owned_channel(name: &str) -> bool {
             | USAGE_STATS_CHANNEL
             | MODE_TASK_CHANNEL
             | WINDOW_CONTROLLER_CHANNEL
-            | LAN_ACCESS_CHANNEL
+            // `LAN_ACCESS_CHANNEL` 刻意不在此列：LT-16.4a 只落了 Rust 侧 supervisor
+            // （`mode-server::LanHostSupervisor`）却没有注入 inprocess（`lan_host: None`），
+            // 而 Node Host 的 `lanAccessService` 仍按 restoreOnStart 自己起着 45880 监听
+            // 并持有配对状态。两边同时上电会双监听（45880 被 Node 占用→回落随机端口）
+            // 与状态分叉。翻转前先把频道留在 Node：由壳内应答只会得到
+            // 「requires the LAN server supervisor (16.4a, not assembled)」。
+            // 详见 docs/plans/2026-11-22-lt16-node-host-retirement.md「翻转约束」。
             | MCP_SYNC_CHANNEL
             | AGENT_HEALTH_CHANNEL
             | MODE_AGENT_CHANNEL
@@ -150,7 +156,8 @@ fn default_owned_channels() -> Vec<String> {
         USAGE_STATS_CHANNEL,
         MODE_TASK_CHANNEL,
         WINDOW_CONTROLLER_CHANNEL,
-        LAN_ACCESS_CHANNEL,
+        // 同 `is_owned_channel`：lan-access 翻转前置条件未满足（见那里的注释），
+        // 留在 Node Host 应答。放在这里会让默认集强行接管一个没有 supervisor 的频道。
         MCP_SYNC_CHANNEL,
         AGENT_HEALTH_CHANNEL,
         HOOKS_CHANNEL,
