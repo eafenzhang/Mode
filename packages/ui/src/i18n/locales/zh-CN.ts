@@ -6084,11 +6084,11 @@ const zhCN: Record<string, string> = {
     "首个会话启动时，Mode 会针对该会话精确验证电脑控制工具。",
   "settings.computerUse.title": "电脑控制",
   "settings.lanAccess.description":
-    "本机是否作为被控端对外提供服务：开启后同账号设备可通过直连或公网 Relay 接入；关闭后本机只保留本机访问，外部设备无法连接。",
-  "settings.lanAccess.enable": "允许被远程控制",
+    "只控制是否向同一局域网/Tailscale 暴露本机地址并允许直连。关闭后不再对外监听与应答局域网发现，同账号设备改走服务端中继；远程控制与远程工作区仍可用。",
+  "settings.lanAccess.enable": "允许局域网直连",
   "settings.lanAccess.statusEnabled": "已开启：{address}。同账号设备会优先尝试直连，降低中转延迟。",
   "settings.lanAccess.statusDisabled":
-    "未开启：本机不对外提供服务，同账号设备无法连接（含远程工作区）。",
+    "未开启：同账号设备经服务端中继接入；远程控制与远程工作区仍可用。",
   "settings.lanAccess.pairCode": "配对码",
   "settings.lanAccess.pairCodeFailed": "生成配对码失败",
   "settings.lanAccess.toggleFailed": "切换局域网访问失败",
@@ -6126,7 +6126,7 @@ const zhCN: Record<string, string> = {
   "remoteDesktop.devices.login": "登录账号",
   "remoteDesktop.devices.emptyNoHost": "同账号下还没有在线的 Host",
   "remoteDesktop.devices.emptyNoHostHint":
-    "请在另一台设备登录同一账号，并在「设置 → 远程控制」开启「允许被远程控制」；如需看画面还需开启「允许被远程桌面」。",
+    "请在另一台设备登录同一账号并保持在线；如需远程桌面画面，还需在该设备开启「允许被远程桌面」。",
   "remoteDesktop.devices.retry": "重试",
   "remoteDesktop.devices.openLanAccess": "打开远程控制设置",
   // 画质档位（P1-3）：连接前选择，随会话请求下发给被控。

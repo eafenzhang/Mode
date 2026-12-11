@@ -19,12 +19,13 @@ const EMPTY_STATE: LanAccessState = {
 /**
  * 设置页「远程控制」分区（docs/specs/remote-control-unified-pairing.md R1/R2/R5）：
  * 产品统一到个人账号后，这里只保留两个开关——
- * - 允许被远程控制（`lanAccessEnabled`）：本机**是否作为被控端对外提供服务**。
- *   开 → 绑 0.0.0.0、启动局域网发现与 Relay 隧道；关 → 只绑 127.0.0.1（loopback 常驻），
- *   外部设备（含同账号）一律无法接入。注意：这不是"少一条直连路径"，而是整体不可外部访问
- *   ——`lanAccessServer` 在 localOnly 下连 Relay 隧道都不建立（见该文件 `startRelayTunnel`）。
- * - 允许被远程桌面（`rdEnabled`）：在"被远程控制"之上**再放开画面**。它对应握手时下发的
- *   `serverEnabled` 能力位；关掉则远程桌面请求被直接拒绝。远程工作区不受此开关影响。
+ * - 允许局域网直连（`lanAccessEnabled`）：只控制**是否向局域网/Tailscale 暴露本机地址**。
+ *   开 → 绑 0.0.0.0、启动 UDP 发现与 relay 出站隧道；关 → 只绑 127.0.0.1（loopback 常驻）。
+ *   注意：关闭**不影响** v3 远程控制/远程工作区——它们经服务端中继、用
+ *   `getLocalApiBaseUrl()` 连本机 loopback（见 `serviceAccessor.ts` 的 `getLocalApi`，
+ *   那里明确写了"与允许局域网直连解耦"）。这条开关只关掉"直连这条路"。
+ * - 允许被远程桌面（`rdEnabled`）：握手时下发的 `serverEnabled` 能力位。关掉则远程桌面
+ *   请求被直接拒绝（`evaluateRemoteDesktopRequest`）；远程工作区不受此开关影响。
  *
  * 配对码、已配对客户端清单、「我配对的对端」都随配对入口一起移除；授权来源是同账号目录，
  * 后端配对接口仅保留给 CLI / 旧客户端。

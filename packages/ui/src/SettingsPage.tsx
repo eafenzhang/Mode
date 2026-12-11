@@ -1464,7 +1464,7 @@ export function SettingsPage({
                         ) : activeSection === "remoteDesktop" || activeSection === "lanAccess" ? (
                           // 远程控制（合并原「远程桌面」与「局域网访问」为单卡片被控面，
                           // 2026-10-13；见 settingsPageConfig 与 RemoteControlSettingsSection）：
-                          // 分区导语 + 两个开关（被远程控制 = 是否对外提供服务，被远程桌面 = 是否放开画面）
+                          // 分区导语 + 两个开关（局域网直连 = 是否暴露直连入口，被远程桌面 = 是否放开画面）
                           // + 编码/安全提示。lanAccess 作为历史意图别名保留，落到同一分区内容。
                           <RemoteControlSettingsSection />
                         ) : activeSection === "memory" ? (

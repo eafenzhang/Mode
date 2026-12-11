@@ -6380,12 +6380,12 @@ const enUS: Record<string, string> = {
     "Mode will verify the Computer Use tools against the exact session when your first session starts.",
   "settings.computerUse.title": "Computer Use",
   "settings.lanAccess.description":
-    "Whether this machine acts as a controlled host: when on, same-account devices can connect over a direct path or the public Relay; when off, only local access remains and external devices cannot connect.",
-  "settings.lanAccess.enable": "Allow being remote-controlled",
+    "Only controls whether this machine publishes LAN addresses and accepts direct connections. When off, it stops the external listener and LAN discovery, and same-account devices fall back to the server relay; remote control and remote workspaces still work.",
+  "settings.lanAccess.enable": "Allow LAN direct",
   "settings.lanAccess.statusEnabled":
     "On: {address}. Same-account devices try a direct path first to cut relay latency.",
   "settings.lanAccess.statusDisabled":
-    "Off: this machine is not reachable from other devices (remote workspaces included).",
+    "Off: same-account devices connect through the server relay; remote control and remote workspaces still work.",
   "settings.lanAccess.pairCode": "Pairing code",
   "settings.lanAccess.pairCodeFailed": "Failed to generate the pairing code",
   "settings.lanAccess.toggleFailed": "Failed to change LAN access",
@@ -6425,7 +6425,7 @@ const enUS: Record<string, string> = {
   "remoteDesktop.devices.login": "Sign in",
   "remoteDesktop.devices.emptyNoHost": "No online host on this account yet",
   "remoteDesktop.devices.emptyNoHostHint":
-    'Sign in with the same account on another device and turn on "Allow being remote-controlled" under Settings → Remote control. To see the screen, also turn on "Allow being remote-desktop controlled".',
+    'Sign in with the same account on another device and keep it online. To see the screen, also turn on "Allow being remote-desktop controlled" on that device.',
   "remoteDesktop.devices.retry": "Retry",
   "remoteDesktop.devices.openLanAccess": "Open remote control settings",
   // Quality presets (P1-3): chosen before connecting, sent with the session request.
