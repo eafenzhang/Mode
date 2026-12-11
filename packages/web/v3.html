@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#161616" />
     <meta name="color-scheme" content="dark" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon.ico" />
+    <!-- 与 index.html 同一个 App 图标（Mode 的 M）。`type` 必须写 image/x-icon：
+         该文件是 7 个尺寸的 ICO，标成 image/png 时部分浏览器会按类型不符直接忽略。 -->
+    <link rel="icon" type="image/x-icon" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" href="/favicon.ico" />
     <title>Mode - 远程控制</title>
     <!-- 独立入口不写内联脚本：rc.mymode.cloud 的 CSP 是 script-src 'self'。
          主题在 entry.tsx 里由 applyWebThemeToDocument 统一落地；这里只给首屏底色，
