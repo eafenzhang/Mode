@@ -75,10 +75,17 @@ export async function createHostLogFileSink(
   const now = options.now ?? (() => new Date());
   let writeChain: Promise<void> = Promise.resolve();
   // 启动时顺手清理超期文件（best-effort；失败不影响本进程写日志）。
-  void (async () => {
+  // **必须用同一个 `now()`**：写入按注入时钟取文件名，清理若用真实时钟，
+  // 两边就会对同一天给出不同判断——注入 2026-10-26 时，真实日期（如 2026-12-11）
+  // 会把刚写的文件判成「超期 46 天」并删掉，测试因此偶发 ENOENT。
+  //
+  // 清理任务单独持有 promise 并纳进 `flush()`：它是**后台并发**的，若不纳入，
+  // 调用方 flush 完立刻断言时，清理可能刚好删掉刚写的文件（CI 上 3ms 就失败的形态）。
+  const cleanup: Promise<void> = (async () => {
     try {
+      const cutoff = now();
       for (const name of await readdir(dir)) {
-        if (isExpiredHostLogFile(name)) {
+        if (isExpiredHostLogFile(name, cutoff)) {
           await unlink(join(dir, name));
         }
       }
@@ -103,6 +110,6 @@ export async function createHostLogFileSink(
           broken = true;
         });
     },
-    flush: () => writeChain,
+    flush: () => Promise.all([cleanup, writeChain]).then(() => undefined),
   };
 }
