@@ -589,11 +589,10 @@ pub fn service_channel_names() -> Vec<&'static str> {
         SETTING_CHANNEL,
         CREDENTIAL_CHANNEL,
         SYSTEM_CHANNEL,
-        // `LAN_ACCESS_CHANNEL` 刻意不在批量名单里：Rust `LanHostSupervisor` 尚未注入
-        // （`ChannelAssemblyOptions.lan_host` 恒为 None），而 Node Host 的
-        // `lanAccessService` 仍在跑自己的 45880 监听并持有配对状态。两边同时上电会
-        // 造成双监听与状态分叉，所以翻转前置条件满足前该频道留在 Node。
-        // 详见 docs/plans/2026-11-22-lt16-node-host-retirement.md「翻转约束」。
+        // LT-16.4a 翻转（2026-12-11）：壳内注入 `LanHostSupervisor` 后重新纳入批量名单。
+        // 与 `is_owned_channel` 及 `default_set_matches_the_shared_service_channel_list`
+        // 保持一致；`lan_host: None` 时该频道仍会显式报错（fail-closed）。
+        LAN_ACCESS_CHANNEL,
         FILE_CHANNEL,
         FILE_WATCHER_CHANNEL,
         COMMANDS_CHANNEL,

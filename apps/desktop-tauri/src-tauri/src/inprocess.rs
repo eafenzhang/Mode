@@ -29,7 +29,7 @@ use host_channels::{
     ORCAROUTER_CHANNEL,
     PROVIDER_SETTINGS_CHANNEL,
     PLUGIN_MANAGEMENT_CHANNEL,
-    GIT_CHECKPOINT_CHANNEL, HOOKS_CHANNEL, MCP_SYNC_CHANNEL,
+    GIT_CHECKPOINT_CHANNEL, HOOKS_CHANNEL, LAN_ACCESS_CHANNEL, MCP_SYNC_CHANNEL,
     MEDIA_PREVIEW_CHANNEL,
     MEMORY_CHANNEL, MODE_AGENT_CHANNEL, MODE_TASK_CHANNEL, PLUGIN_SYNC_CHANNEL, SETTING_CHANNEL,
     SETTINGS_SYNC_CHANNEL, SKILLS_CHANNEL, SKILL_SYNC_CHANNEL, SUBAGENTS_CHANNEL, SYSTEM_CHANNEL,
@@ -106,13 +106,10 @@ fn is_owned_channel(name: &str) -> bool {
             | USAGE_STATS_CHANNEL
             | MODE_TASK_CHANNEL
             | WINDOW_CONTROLLER_CHANNEL
-            // `LAN_ACCESS_CHANNEL` 刻意不在此列：LT-16.4a 只落了 Rust 侧 supervisor
-            // （`mode-server::LanHostSupervisor`）却没有注入 inprocess（`lan_host: None`），
-            // 而 Node Host 的 `lanAccessService` 仍按 restoreOnStart 自己起着 45880 监听
-            // 并持有配对状态。两边同时上电会双监听（45880 被 Node 占用→回落随机端口）
-            // 与状态分叉。翻转前先把频道留在 Node：由壳内应答只会得到
-            // 「requires the LAN server supervisor (16.4a, not assembled)」。
-            // 详见 docs/plans/2026-11-22-lt16-node-host-retirement.md「翻转约束」。
+            // LT-16.4a 翻转（2026-12-11）：壳内从 `main` 注入 `LanHostSupervisor`
+            // （`lan_host` 参数），Node 侧 `lanAccessService` 改为 `restoreOnStart: false`，
+            // 只保留频道投影不再自己监听——两半必须同时生效，否则 45880 会被双绑定。
+            | LAN_ACCESS_CHANNEL
             | MCP_SYNC_CHANNEL
             | AGENT_HEALTH_CHANNEL
             | MODE_AGENT_CHANNEL
@@ -156,8 +153,8 @@ fn default_owned_channels() -> Vec<String> {
         USAGE_STATS_CHANNEL,
         MODE_TASK_CHANNEL,
         WINDOW_CONTROLLER_CHANNEL,
-        // 同 `is_owned_channel`：lan-access 翻转前置条件未满足（见那里的注释），
-        // 留在 Node Host 应答。放在这里会让默认集强行接管一个没有 supervisor 的频道。
+        // 同 `is_owned_channel`：LT-16.4a 翻转后由壳内 supervisor 应答。
+        LAN_ACCESS_CHANNEL,
         MCP_SYNC_CHANNEL,
         AGENT_HEALTH_CHANNEL,
         HOOKS_CHANNEL,
@@ -252,8 +249,37 @@ impl InprocessState {
         agent_control: Arc<AgentControlClient>,
         mode_builtin_provider_config_path: Option<String>,
     ) -> Arc<Self> {
+        Self::from_env_with_lan_host(
+            supervisor,
+            data_root,
+            agent_control,
+            mode_builtin_provider_config_path,
+            None,
+        )
+    }
+
+    /// 同上，另接受壳内 LAN supervisor（LT-16.4a 翻转后 `lan-access` 管理面的实现）。
+    ///
+    /// 单列一个入参而不是从 env 读：supervisor 是进程级单例，由 `main` 构造一次后
+    /// 传进来；`lan_host: None` 时频道回退「显式报错」（fail-closed，不起半成品监听）。
+    pub fn from_env_with_lan_host(
+        supervisor: Arc<HostSupervisor>,
+        data_root: PathBuf,
+        agent_control: Arc<AgentControlClient>,
+        mode_builtin_provider_config_path: Option<String>,
+        lan_host: Option<Arc<dyn host_channels::lan_access::LanAccessHostPort>>,
+    ) -> Arc<Self> {
         let mut owned = Vec::new();
         for name in resolve_channel_requests(std::env::var(ENV_CHANNELS).ok().as_deref()) {
+            // `lan-access` 只在壳内真的装配了 supervisor 时才接管：否则频道会被
+            // 壳内应答但每个方法都报「not assembled」，比留在 Node（完整实现）更糟。
+            // 这条与 `host::set_lan_host_inprocess` 同判据，保证「谁说接管、谁真实现」一致。
+            if name == LAN_ACCESS_CHANNEL && lan_host.is_none() {
+                crate::host::shell_log(
+                    "inprocess lan-access left to Node: no LAN supervisor assembled",
+                );
+                continue;
+            }
             if is_owned_channel(&name) {
                 owned.push(name);
             } else {
@@ -277,6 +303,7 @@ impl InprocessState {
                 Arc::clone(&agent_control),
                 StdArc::clone(&task_events),
                 mode_builtin_provider_config_path.clone(),
+                lan_host,
                 local_rx,
                 out_tx,
             ));
@@ -372,6 +399,7 @@ async fn run_consumer(
     agent_control: StdArc<AgentControlClient>,
     task_events: StdArc<host_channels::mode_task::TaskEventBus>,
     mode_builtin_provider_config_path: Option<String>,
+    lan_host: Option<Arc<dyn host_channels::lan_access::LanAccessHostPort>>,
     mut rx: UnboundedReceiver<(Option<u32>, Vec<u8>)>,
     out_tx: UnboundedSender<Vec<u8>>,
 ) {
@@ -383,6 +411,7 @@ async fn run_consumer(
         &agent_control,
         &task_events,
         mode_builtin_provider_config_path.as_deref(),
+        lan_host.clone(),
     );
     let mut scoped: std::collections::HashMap<u32, ChannelServer> =
         std::collections::HashMap::new();
@@ -401,6 +430,7 @@ async fn run_consumer(
                 &agent_control,
                 &task_events,
                 mode_builtin_provider_config_path.as_deref(),
+                lan_host.clone(),
             );
             generation = current;
         }
@@ -415,6 +445,7 @@ async fn run_consumer(
                         &agent_control,
                         &task_events,
                         mode_builtin_provider_config_path.as_deref(),
+                        lan_host.clone(),
                     )
                 });
                 server.handle_frame(&payload);
@@ -457,6 +488,7 @@ fn build_server(
     agent_control: &StdArc<AgentControlClient>,
     task_events: &StdArc<host_channels::mode_task::TaskEventBus>,
     mode_builtin_provider_config_path: Option<&str>,
+    lan_host: Option<Arc<dyn host_channels::lan_access::LanAccessHostPort>>,
 ) -> ChannelServer {
     let mut server = ChannelServer::new(
         // 同时给 remote attach 的 scoped 出站用，所以先克隆再交出所有权。
@@ -474,8 +506,9 @@ fn build_server(
         on_shell_log: Some(StdArc::new(|message: &str| crate::host::shell_log(message))),
         // 进程级共享：mode-task → window-controller 事件桥与 automation 终态订阅同源。
         task_events: StdArc::clone(task_events),
-        // LAN supervisor 装配待 inprocess 接入（16.4a 续）：当前 lan-access 管理面显式报错。
-        lan_host: None,
+        // LT-16.4a 翻转：supervisor 由 `main` 构造一次并在所有窗口间共享。
+        // `None` 时频道回退「显式报错」——这正是翻转前的行为，属 fail-closed。
+        lan_host,
         mode_builtin_provider_config_path: mode_builtin_provider_config_path
             .map(str::to_string),
         // remote attach 的 scoped 回帧：走页面桥同一条出站通道（帧已带 0xFF+scopeId）。

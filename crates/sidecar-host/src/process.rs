@@ -74,6 +74,12 @@ pub struct HostConfig {
     /// 桌面 LAN Web 服务的静态根（经 `MODE_WEB_STATIC_ROOT` 传给 Host）。
     /// 由壳从内嵌前端资源解压得到；`None` = 不启用 Web 静态面（开发形态或解压失败）。
     pub web_static_root: Option<PathBuf>,
+    /// LT-16.4a 翻转：壳内已接管 LAN 监听时置 `true`，经 `MODE_LAN_HOST_INPROCESS=1`
+    /// 告知 Host **不要再起自己的监听**（否则 45880 双绑、配对状态分叉）。
+    ///
+    /// Node 侧仍需装配 `lan-access` 频道（对端侧 discoverPeers/pairPeer 等尚在 Node），
+    /// 只是不再拥有监听生命周期。
+    pub lan_host_inprocess: bool,
     pub ready_timeout: Duration,
     pub inbound_capacity: usize,
 }
@@ -100,6 +106,7 @@ impl HostConfig {
             data_base_dir: PathBuf::new(),
             resources_dir: None,
             web_static_root: None,
+            lan_host_inprocess: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             inbound_capacity: DEFAULT_INBOUND_CAPACITY,
         }
@@ -120,6 +127,7 @@ impl HostConfig {
             data_base_dir: PathBuf::new(),
             resources_dir: None,
             web_static_root: None,
+            lan_host_inprocess: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             inbound_capacity: DEFAULT_INBOUND_CAPACITY,
         }
@@ -287,6 +295,11 @@ impl HostHandle {
         // 用同一份文件提供 web.html；解压失败时不设，保持 API-only。
         if let Some(web_static_root) = &config.web_static_root {
             command.env("MODE_WEB_STATIC_ROOT", web_static_root);
+        }
+        // 壳内已接管监听：明确告知 Host 不要再起监听（双绑 45880 会回落随机端口，
+        // 用户看到的开关状态与真实监听地址就对不上了）。
+        if config.lan_host_inprocess {
+            command.env("MODE_LAN_HOST_INPROCESS", "1");
         }
 
         let mut child = command.spawn().map_err(HostError::Spawn)?;

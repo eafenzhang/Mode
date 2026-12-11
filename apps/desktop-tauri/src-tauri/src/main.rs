@@ -70,6 +70,22 @@ fn main() {
         // `terminal://data|exit` 推给渲染层；Host 死亡/重生不再影响终端。
         app.manage(mode_tauri::terminal::create_manager(&handle));
 
+        // LT-16.4a 翻转：LAN 监听是进程级资源，supervisor 只构造一次并注入所有窗口；
+        // 多窗口各起一个会抢同一个端口。
+        //
+        // **必须早于 `host::start`**：`resolve_config` 要据此决定是否告诉 Node
+        // 「不要自己起监听」。构造失败就让 Node 继续拥有监听（回退到翻转前语义），
+        // 这是唯一不会两头空的组合——壳内没实现 + Node 也不监听，等于功能消失。
+        let data_root_early = mode_tauri::host::resolve_data_root(&handle);
+        let lan_host =
+            mode_tauri::lan_host::LanHostSupervisorHandle::from_data_root(&data_root_early);
+        mode_tauri::host::set_lan_host_inprocess(lan_host.is_some());
+        if lan_host.is_none() {
+            eprintln!(
+                "[mode-tauri] lan_host supervisor unavailable; Node keeps LAN listener (pre-flip behavior)"
+            );
+        }
+
         let supervisor = mode_tauri::host::start(&handle);
         eprintln!(
             "[mode-tauri] host startupId={} pid={}",
@@ -102,11 +118,18 @@ fn main() {
             &std::env::current_dir().unwrap_or_else(|_| data_root.clone()),
         )
         .map(|(bundled, _)| bundled);
-        let inprocess = mode_tauri::inprocess::InprocessState::from_env(
+        // 按持久化开关恢复监听（关着也起回环：v3 工作区/远程桌面依赖本机 API）。
+        if let Some(lan_host) = lan_host.as_ref() {
+            lan_host.restore();
+        }
+        let inprocess = mode_tauri::inprocess::InprocessState::from_env_with_lan_host(
             std::sync::Arc::clone(&supervisor),
             data_root.clone(),
             agent_control,
             bundled_provider_config_path,
+            lan_host
+                .as_ref()
+                .map(mode_tauri::lan_host::LanHostSupervisorHandle::port),
         );
         // G2.5：automation 宿主进壳（默认关闭）。开关 = `MODE_RUST_AUTOMATION=1`，
         // 与 sidecar 的 `serviceAccessor` 同判据——两边必须同开关，否则双派发。

@@ -349,7 +349,16 @@ export async function createLanAccessHostService(
     return state;
   }
 
-  if (options.restoreOnStart !== false) {
+  // LT-16.4a 翻转：壳内 `LanHostSupervisor` 已接管监听生命周期，这里不能再起一份。
+  // 双绑的后果是 45880 被先到者占用、后到者回落随机端口——用户看到的开关状态与
+  // 真实监听地址对不上，配对状态也会在两边分叉（见
+  // docs/plans/2026-11-22-lt16-node-host-retirement.md「翻转约束」）。
+  //
+  // 频道本身仍由本适配器装配：`discoverPeers` / `pairPeer` / `getPeerWorkspaces`
+  // 的对端侧实现还在 Node（本次只翻转管理面），设置页 `getState` 也仍走这里。
+  if (process.env.MODE_LAN_HOST_INPROCESS === "1") {
+    log("lan_access_skipped reason=lan_host_inprocess");
+  } else if (options.restoreOnStart !== false) {
     const settingService = services.getOptional(ISettingService);
     const settings = await settingService?.get().catch(() => null);
     // 本机服务常驻（R5）：开关关着也起 loopback，v3 工作区/远程桌面才能经 E2EE 隧道

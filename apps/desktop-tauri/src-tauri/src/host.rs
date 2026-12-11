@@ -136,6 +136,24 @@ fn default_sidecar_cwd() -> Option<PathBuf> {
     None
 }
 
+/// 壳内是否接管了 LAN 监听（LT-16.4a 翻转）。
+///
+/// 由 `main` 在构造出 `LanHostSupervisor` 之后、`host::start` 之前设置；`resolve_config`
+/// 据此决定是否给 Host 注入 `MODE_LAN_HOST_INPROCESS=1`。
+///
+/// 用进程级静态而不是 `AppHandle` 状态：`resolve_config` 不持有 `State`，而这里需要
+/// 在「Host 每次（重）生代」时读到同一个值——重生不该改变翻转结论。
+static LAN_HOST_INPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 标记壳内 LAN supervisor 已装配（`true` 时 Node 不再自己监听）。
+pub fn set_lan_host_inprocess(inprocess: bool) {
+    LAN_HOST_INPROCESS.store(inprocess, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn lan_host_inprocess() -> bool {
+    LAN_HOST_INPROCESS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// 起 Host 需要的全部配置（路径、隔离与 startupId 都在这里收敛）。
 pub fn resolve_config<R: Runtime>(app: &AppHandle<R>) -> HostConfig {
     let startup_id = new_startup_id();
@@ -174,6 +192,12 @@ pub fn resolve_config<R: Runtime>(app: &AppHandle<R>) -> HostConfig {
     // 统一前端构建：内嵌资源给 Tauri 窗口用，同时解压一份给 Host 的 LAN Web 服务。
     // 解压失败只影响浏览器入口，桌面窗口仍走内嵌资源。
     config.web_static_root = crate::web_assets::extract(app);
+    // LT-16.4a 翻转：壳内 `lan_host` 接管监听后，Host 不能再起自己的 45880。
+    // Node 侧仍装配 lan-access 频道（对端侧 discoverPeers/pairPeer 尚在 Node），
+    // 只交出监听生命周期；两边同时监听会双绑并让配对状态分叉。
+    // 壳内 supervisor 没构造成功时保持 `false`——让 Node 继续监听（翻转前语义），
+    // 避免「壳内没实现 + Node 也不监听」把功能整个弄丢。
+    config.lan_host_inprocess = lan_host_inprocess();
     config.startup_id = startup_id.clone();
     config.attempt_id = format!("{startup_id}-a1");
     // `MODE_DATA_BASE_DIR` 是**基**目录：原样透传给子进程，由 Host 派生 `{base}/.mode`

@@ -13,6 +13,8 @@ pub mod agent_runtime;
 pub mod automation;
 pub mod host;
 pub mod inprocess;
+/// LT-16.4a 翻转：壳内 LAN supervisor（`lan-access` 管理面）。
+pub mod lan_host;
 pub mod power;
 pub mod single_instance;
 pub mod terminal;

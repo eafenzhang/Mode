@@ -3750,6 +3750,7 @@ dependencies = [
  "file-service",
  "file-watcher",
  "host-channels",
+ "mode-server",
  "off-peak-repo",
  "official-mcp-auth",
  "platform",
