@@ -393,8 +393,42 @@ impl AgentRuntimeRegistry {
 
         let spec = (self.factory)(target)?;
         let runtime = spec.runtime;
+        // `spawn` 内部切到常驻 runtime 执行，返回 JoinHandle 的 future：这里 await
+        // 只等"创建完成"，不改变调用方 runtime 的归属（详见 `spawn` 的文档）。
         let spawned = spawn(spec).await?;
         let process = Arc::new(spawned.process);
+        // Agent 的 stderr 必须有人消费：`spawn()` 把它塞进 broadcast channel，但此前
+        // 这里只取 `spawned.process`，receiver 直接随结构体丢弃 —— 于是 agent 异常
+        // 退出时调用方只看到 `ClientError::Closed`（stdout EOF），**退出原因一个字都
+        // 看不到**（实测：插件市场报 "Mode Protocol client is closed"，Host 日志里
+        // agent 仅留一行 spawn，无法定位）。这里把 stderr 原样转进 Host 日志并加上
+        // runtime/pid 前缀，与 `agent-process: spawn ...` 行对齐，便于对照。
+        {
+            let pid = process.pid();
+            let runtime = format!("{runtime:?}");
+            // `Receiver` 没有 `Default`（不能 mem::take），用 `Option` 取走所有权。
+            let mut stderr_slot = Some(spawned.stderr);
+            if let Some(stderr) = stderr_slot.take() {
+                tokio::spawn(async move {
+                    let mut stderr = stderr;
+                    loop {
+                        match stderr.recv().await {
+                            Ok(line) => eprintln!("agent[{runtime} {pid}] {line}"),
+                            // 落后丢弃：诊断面不追求完整，不能因为日志积压反压 agent 本身。
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            // **stderr 流关闭 = 子进程已退出**（管道的写端随进程消亡）。
+                            // 这是本结构里唯一能观察到「agent 消失」的信号：`AgentProcess`
+                            // 从不 wait 子进程，所以进程没了 Rust 侧原本毫无感知。打一条
+                            // 归因日志，至少能把"何时死的"钉在时间线上。
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                eprintln!("agent[{runtime} {pid}] stderr closed; process exited");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
         if let Some(handler) = self
             .request_handler
             .lock()

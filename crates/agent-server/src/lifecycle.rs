@@ -80,12 +80,22 @@ pub fn run_main() -> ExitCode {
         // 生产入口：数据根来自 env（`MODE_DATA_BASE_DIR` → 家目录），存储门在
         // run_stdio 的启动段发出 `startup/storageState` 通知。
         let server = Arc::new(AgentServer::from_env());
-        match run_stdio(tokio::io::stdin(), tokio::io::stdout(), server).await {
+        let started = std::time::Instant::now();
+        let result = run_stdio(tokio::io::stdin(), tokio::io::stdout(), server).await;
+        // 退出归因：stdio 循环返回 `Ok(())` 的正常路径只有一种——stdin EOF。
+        // 宿主侧看到的是 `ClientError::Closed`（stdout EOF），两端是同一事件；
+        // 记录耗时与结论才能在"进程莫名消失"时立刻区分「对端主动关管道」与
+        // 「自己崩了」（后者会走上面的 Err 分支并打印具体错误）。
+        match &result {
+            Ok(()) => eprintln!(
+                "agent-server: stdin EOF after {}ms, exiting cleanly",
+                started.elapsed().as_millis()
+            ),
+            Err(error) => eprintln!("agent-server: {error}"),
+        }
+        match result {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("agent-server: {error}");
-                ExitCode::FAILURE
-            }
+            Err(_) => ExitCode::FAILURE,
         }
     })
 }

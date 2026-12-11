@@ -326,6 +326,29 @@ impl AgentControlClient {
                     workspace_key: target.workspace_key(),
                 })?,
         };
+        // **自愈**：`get_or_spawn` 只按 registry 条目判活（`live_entry` 看
+        // `client.is_closed()`），而 agent 进程可能在外部被终止（实测：spawn 后
+        // 6–9 秒进程消失，`try_wait()` 与 stderr EOF 都观察不到，只有 stdout EOF
+        // 会让 client 进入 closed）。拿到进程后立刻复核一次：已关闭就作废该条目
+        // 重新拉起，避免把 `ClientError::Closed` 原样抛给调用方（UI 侧表现为
+        // "Mode Protocol client is closed"，且本次请求作废）。
+        //
+        // 只在 StartIfNeeded 下自愈：`ExistingOnly` 的语义是纯观察，不能因为
+        // 目标不可用就偷偷 spawn（见函数文档）。
+        let process = if policy == RuntimePolicy::StartIfNeeded && process.client().is_closed() {
+            eprintln!(
+                "agent-process: registry entry for {} is closed; respawning",
+                target.workspace_key()
+            );
+            self.registry
+                .invalidate(&target.workspace_key(), std::time::Duration::ZERO)
+                .await;
+            self.registry
+                .get_or_spawn(&target.registry_target())
+                .await?
+        } else {
+            process
+        };
         // 只有允许拉起的路径才做 Provider 交付；existing-only 读取保持纯观察语义。
         if policy == RuntimePolicy::StartIfNeeded {
             self.sync_provider_for_process(target, &process, false)

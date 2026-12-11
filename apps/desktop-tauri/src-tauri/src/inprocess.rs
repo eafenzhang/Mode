@@ -177,10 +177,12 @@ fn default_owned_channels() -> Vec<String> {
 fn resolve_channel_requests(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw else {
         // W2 翻面：默认集接管全部白名单业务频道。
-        let mut owned = default_owned_channels();
-        // S2 翻面：mode-agent 整体切换（spec host-ownership-switch.md，无半个频道）。
-        owned.push(MODE_AGENT_CHANNEL.to_string());
-        return owned;
+        //
+        // S2 的 `mode-agent` 已并入 `default_owned_channels()`（见该函数末尾），
+        // 这里**不再追加**。此前这里又 push 了一次，导致默认集里 `mode-agent`
+        // 出现两次（启动日志 `inprocess channels enabled: ...,mode-agent,mode-agent`
+        // 即此），同一个频道被注册两遍，路由/监听表出现两份。
+        return default_owned_channels();
     };
     let requested: Vec<String> = raw
         .split(',')
