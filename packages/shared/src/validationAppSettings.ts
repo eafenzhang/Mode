@@ -112,6 +112,9 @@ const remoteWorkspaceTargetSchema = z.discriminatedUnion("kind", [
     kind: z.literal("v3"),
     deviceId: z.string().trim().min(1).max(128),
     deviceName: z.string().trim().max(128).optional(),
+    // 与 v3ConnectOptionsSchema 同步：会话记录需要持久化所选工作区，否则恢复后丢上下文。
+    workspacePath: z.string().trim().min(1).optional(),
+    workspaceIdentity: z.string().trim().min(1).optional(),
   }),
 ]);
 

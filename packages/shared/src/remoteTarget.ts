@@ -60,6 +60,15 @@ export interface V3ConnectOptions {
   deviceId: string;
   /** 展示名；不参与身份判等。 */
   deviceName?: string;
+  /**
+   * 对端 Host 上要打开的工作区绝对路径（取自 `remote.workspace.list`）。
+   *
+   * 与 `openWebWorkspace` 的 `path` 参数**不是一回事**：那个是 RPC 的 URL 入口
+   * （默认 `/ws/host`），这个是业务层的工作区目录。缺省时连上后由用户在工作区里选。
+   */
+  workspacePath?: string;
+  /** 工作区身份（远程/容器工作区才有）；参与身份判等，与 `workspacePath` 配对使用。 */
+  workspaceIdentity?: string;
 }
 
 export type RemoteTarget =

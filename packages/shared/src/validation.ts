@@ -113,6 +113,9 @@ export const v3ConnectOptionsSchema = z.object({
   kind: z.literal("v3"),
   deviceId: z.string().trim().min(1).max(128),
   deviceName: z.string().trim().max(128).optional(),
+  // 对端 Host 上要打开的工作区路径（取自 remote.workspace.list）；缺省时连上后由用户选。
+  workspacePath: z.string().trim().min(1).optional(),
+  workspaceIdentity: z.string().trim().min(1).optional(),
 });
 
 export const remoteTargetSchema = z.discriminatedUnion("kind", [
