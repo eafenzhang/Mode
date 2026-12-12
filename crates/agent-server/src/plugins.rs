@@ -104,6 +104,13 @@ impl PluginService {
     pub fn with_paths(home_dir: PathBuf, data_root: PathBuf) -> Self {
         let config_path = data_root.join("cli").join("config.json");
         let storage_root = resolve_plugin_storage_root(&home_dir, &read_storage_dir(&config_path));
+        // 诊断：插件市场「已安装有图标但插件源为空」时，先确认读的是哪个目录。
+        // 播种与读取共用本 storage_root；与壳/Node 的认知不一致就会错位。
+        eprintln!(
+            "[plugins] storage_root={} home_dir={}",
+            storage_root.display(),
+            home_dir.display()
+        );
         Self {
             home_dir,
             config_path,
