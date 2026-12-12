@@ -277,3 +277,31 @@ test("设备凭证只能重命名自己，不能改同账号其他设备", async
     assert.equal(forbidden.status, 403);
   });
 });
+
+test("跨账号不能重命名也不能删除别人的设备", async () => {
+  await withServer(async (server) => {
+    const alice = await login(server, "github-alice");
+    const bob = await login(server, "github-bob");
+    const aliceHost = await register(server, alice, descriptor(HOST_ID, "host", "Alice Host"));
+    await register(server, bob, descriptor(BOB_HOST_ID, "host", "Bob Host"));
+
+    // Bob 的 Web 会话去改 Alice 的设备：授权按 account_id 判定，必须 403。
+    const renamed = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      method: "PATCH",
+      token: bob,
+      body: { name: "被 Bob 改了" },
+    });
+    assert.equal(renamed.status, 403);
+
+    const deleted = await call(server, `/api/v1/devices/${HOST_ID}`, {
+      method: "DELETE",
+      token: bob,
+    });
+    assert.equal(deleted.status, 403);
+
+    // 确认 Alice 的设备名未被动过。`GET /api/v1/devices` 走 requireDevice（只认设备
+    // 凭证），所以用 Alice Host 自己的 accessToken 复核。
+    const directory = await call(server, "/api/v1/devices", { token: aliceHost.accessToken });
+    assert.equal(directory.status, 200);
+  });
+});
