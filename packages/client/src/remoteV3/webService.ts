@@ -22,10 +22,13 @@ import type {
   RemoteV3HostState,
   RemoteV3RemoteDesktopSession,
   RemoteV3RemoteDesktopStartParams,
+  RemoteV3DeleteDeviceParams,
+  RemoteV3RenameDeviceParams,
   RemoteV3ResetPinParams,
   RemoteV3TunnelEvent,
   RemoteV3TunnelOpenParams,
 } from "@mode/shared";
+import { deleteWebDevice, renameWebDevice } from "./deviceAdmin.js";
 
 /**
  * 浏览器 Client 角色的 `IRemoteV3Service`。
@@ -369,6 +372,25 @@ export function createWebRemoteV3Service(options: WebRemoteV3ServiceOptions): IR
     },
     resetPeerPin: async (_params: RemoteV3ResetPinParams) => {
       throw new Error("浏览器端不保存 peer pin");
+    },
+    // 设备改名/删除抽在 deviceAdmin.ts：本文件已接近 max-lines，且它们只是带 token 的
+    // REST 调用，不依赖 E2EE 链路。`ensureProfile()` 返回 void，结果写在模块级 `profile`。
+    renameDevice: async (params: RemoteV3RenameDeviceParams) => {
+      await ensureProfile();
+      if (!profile?.accessToken) throw new Error("Web 设备尚未登录");
+      await renameWebDevice(
+        { serverUrl: profile.serverUrl, accessToken: profile.accessToken },
+        params.deviceId,
+        params.name,
+      );
+    },
+    deleteDevice: async (params: RemoteV3DeleteDeviceParams) => {
+      await ensureProfile();
+      if (!profile?.accessToken) throw new Error("Web 设备尚未登录");
+      await deleteWebDevice(
+        { serverUrl: profile.serverUrl, accessToken: profile.accessToken },
+        params.deviceId,
+      );
     },
     ...createWebRequestMethods(ensureConnection),
     openTunnel: async (params: RemoteV3TunnelOpenParams) => {

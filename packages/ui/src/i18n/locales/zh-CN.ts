@@ -3683,7 +3683,11 @@ const zhCN: Record<string, string> = {
   "settings.plugins.store.info.website": "网站",
   "settings.plugins.store.info.privacyPolicy": "隐私政策",
   "settings.plugins.store.info.termsOfService": "服务条款",
-  "settings.plugins.store.personalEmpty": "还没有插件源，用右上角「添加」接入一个市场源。",
+  // 官方目录 `mode-plugins-official` 按设计不进「插件源」分段（条目只经搜索/已安装条
+  // 可达，见 docs/specs/plugin-store-availability.md）。原文案只说「还没有插件源」，
+  // 会让随包内置插件已播种的用户以为市场坏了——这里说明内置插件在哪里找。
+  "settings.plugins.store.personalEmpty":
+    "内置插件已随应用提供，可在上方搜索或「已安装」中查看；外部插件源可用右上角「添加」接入。",
   "settings.plugins.filter.label": "启用状态",
   "settings.plugins.footerSummary": "共 {total} 个插件 · {enabled} 个已启用",
   "settings.plugins.searchPlaceholder": "搜索插件...",
@@ -6143,6 +6147,14 @@ const zhCN: Record<string, string> = {
   "remoteDesktop.devices.locallyControlledBanner":
     "本机正在被远程控制；断开被控后即可发起远程连接。",
   "remoteDesktop.device.open": "进入桌面",
+  "remoteDesktop.device.rename": "重命名",
+  "remoteDesktop.device.delete": "删除",
+  "remoteDesktop.device.renamePrompt": "重命名设备「{name}」",
+  "remoteDesktop.device.renameInvalid": "设备名称需要 1-64 个字符",
+  "remoteDesktop.device.deleteConfirm":
+    "确定删除设备「{name}」？该设备将立即断开连接，且需要重新登录才能再次注册。",
+  "remoteDesktop.device.renameFailed": "重命名失败",
+  "remoteDesktop.device.deleteFailed": "删除失败",
   "remoteDesktop.modeAgents.mcpInstalled": "MCP：{server}",
   "remoteDesktop.cloud.title": "Mode Cloud",
   "remoteDesktop.cloud.connect": "连接",

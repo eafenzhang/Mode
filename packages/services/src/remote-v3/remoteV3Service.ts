@@ -9,6 +9,8 @@ import type {
   RemoteV3HttpResponse,
   RemoteV3RemoteDesktopSession,
   RemoteV3RemoteDesktopStartParams,
+  RemoteV3DeleteDeviceParams,
+  RemoteV3RenameDeviceParams,
   RemoteV3RequestParams,
   RemoteV3RequestResult,
   RemoteV3ResetPinParams,
@@ -36,6 +38,21 @@ export interface IRemoteV3Service {
   /** 同账号异角色设备目录（只含 descriptor、在线状态与地址）。 */
   /** 本机 Client 角色可访问的同账号 Host 目录。 */
   listHosts(): Promise<RemoteV3DeviceSummary[]>;
+  /**
+   * 重命名账号内的某台设备（只改展示名）。
+   *
+   * 设备名取自主机名，重装/重登会产生新 deviceId 却沿用同名——目录里出现多行
+   * 完全相同的 `Mode Host <主机名>`。改名是用户区分它们的唯一手段。
+   * 只动 `name`，不影响 identityKey / 凭据 / membership。
+   */
+  renameDevice(params: RemoteV3RenameDeviceParams): Promise<void>;
+  /**
+   * 撤销账号内的某台设备。
+   *
+   * 服务端一并吊销凭据与全部 membership 并断开在线连接，**不可撤销**；
+   * 调用方必须先取得用户确认。
+   */
+  deleteDevice(params: RemoteV3DeleteDeviceParams): Promise<void>;
   /** 发起 v3 远程桌面会话，返回本机回环信令/媒体代理地址。 */
   startRemoteDesktop(
     params: RemoteV3RemoteDesktopStartParams,

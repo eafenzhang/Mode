@@ -12,9 +12,11 @@ import {
 } from "@mode/remote-core";
 import type { ICredentialService } from "@mode/services";
 import type {
+  RemoteV3DeleteDeviceParams,
   RemoteV3DeviceSummary,
   RemoteV3HttpRequestParams,
   RemoteV3HttpResponse,
+  RemoteV3RenameDeviceParams,
   RemoteV3RequestParams,
   RemoteV3RequestResult,
 } from "@mode/shared";
@@ -26,6 +28,8 @@ import {
   refreshRemoteV3Tokens,
   registerRemoteV3OwnedRole,
 } from "./api.js";
+// 设备改名/撤销单独成文件（api.ts 已到 max-lines 上限，且这两个操作只依赖原生 fetch）。
+import { deleteRemoteV3Device, renameRemoteV3Device } from "./deviceAdmin.js";
 import {
   clearRemoteV3ClientTokens,
   loadOrCreateRemoteV3ClientProfile,
@@ -171,6 +175,60 @@ export class RemoteV3ClientRuntime {
       });
       return devices.filter((device) => device.role === "host");
     }
+  }
+
+  /**
+   * 账号级设备操作的公共外壳：取 serverUrl + accessToken → 执行 → 凭证失效时
+   * 刷新/重注册后重试一次（与 `listHosts` 同一套恢复语义）。
+   */
+  private async withClientProfile<T>(
+    run: (serverUrl: string, accessToken: string) => Promise<T>,
+  ): Promise<T> {
+    const serverUrl = this.deps.getServerUrl();
+    if (!serverUrl) throw new Error("远程控制服务地址未配置");
+    const profile = await this.ensureProfile(serverUrl);
+    const accessToken = profile.accessToken;
+    if (!accessToken) throw new Error("Client access token 缺失");
+    try {
+      return await run(serverUrl, accessToken);
+    } catch (error) {
+      if (isClientCredentialFailure(error)) {
+        const next = await this.reRegisterClient(serverUrl, describeFailure(error));
+        if (!next.accessToken) throw new Error("Client access token 缺失");
+        return await run(serverUrl, next.accessToken);
+      }
+      const next = await this.refreshClient(serverUrl, profile);
+      if (!next.accessToken) throw new Error("Client access token 缺失");
+      return await run(serverUrl, next.accessToken);
+    }
+  }
+
+  async renameDevice(params: RemoteV3RenameDeviceParams): Promise<void> {
+    const name = params.name.trim();
+    // 与服务端同一约束（1-64 字符），先在本地挡掉一次往返。
+    if (name.length === 0 || name.length > 64) {
+      throw new Error("设备名称需要 1-64 个字符");
+    }
+    await this.withClientProfile((serverUrl, accessToken) =>
+      renameRemoteV3Device({
+        serverUrl,
+        accessToken,
+        deviceId: params.deviceId,
+        name,
+        fetchImpl: this.deps.fetchImpl,
+      }),
+    );
+  }
+
+  async deleteDevice(params: RemoteV3DeleteDeviceParams): Promise<void> {
+    await this.withClientProfile((serverUrl, accessToken) =>
+      deleteRemoteV3Device({
+        serverUrl,
+        accessToken,
+        deviceId: params.deviceId,
+        fetchImpl: this.deps.fetchImpl,
+      }),
+    );
   }
 
   async httpRequest(params: RemoteV3HttpRequestParams): Promise<RemoteV3HttpResponse> {

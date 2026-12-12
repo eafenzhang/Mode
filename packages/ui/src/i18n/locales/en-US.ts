@@ -3945,7 +3945,9 @@ const enUS: Record<string, string> = {
   "settings.plugins.store.info.website": "Website",
   "settings.plugins.store.info.privacyPolicy": "Privacy policy",
   "settings.plugins.store.info.termsOfService": "Terms of service",
-  "settings.plugins.store.personalEmpty": "No plugin source yet — use Add to connect one.",
+  // 官方目录按设计不进「插件源」分段（见 zh-CN 同位注释）。原文案会让用户误以为市场坏了。
+  "settings.plugins.store.personalEmpty":
+    "Bundled plugins ship with the app — find them above via search or under Installed. Use Add to connect an external source.",
   "settings.plugins.filter.label": "Status filter",
   "settings.plugins.footerSummary": "{total} plugins · {enabled} enabled",
   "settings.plugins.searchPlaceholder": "Search plugins...",
@@ -6442,6 +6444,14 @@ const enUS: Record<string, string> = {
   "remoteDesktop.devices.locallyControlledBanner":
     "This machine is being controlled remotely; disconnect that session to start a remote connection.",
   "remoteDesktop.device.open": "Open desktop",
+  "remoteDesktop.device.rename": "Rename",
+  "remoteDesktop.device.delete": "Delete",
+  "remoteDesktop.device.renamePrompt": "Rename device \"{name}\"",
+  "remoteDesktop.device.renameInvalid": "Device name must be 1-64 characters",
+  "remoteDesktop.device.deleteConfirm":
+    "Delete device \"{name}\"? It disconnects immediately and must sign in again to re-register.",
+  "remoteDesktop.device.renameFailed": "Rename failed",
+  "remoteDesktop.device.deleteFailed": "Delete failed",
   "remoteDesktop.modeAgents.mcpInstalled": "MCP: {server}",
   "remoteDesktop.cloud.title": "Mode Cloud",
   "remoteDesktop.cloud.connect": "Connect",

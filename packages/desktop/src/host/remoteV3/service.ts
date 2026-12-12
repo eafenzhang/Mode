@@ -12,6 +12,7 @@ import type { IRemoteV3Service } from "@mode/services";
 import type {
   RemoteV3BeginLoginParams,
   RemoteV3ConfigureParams,
+  RemoteV3DeleteDeviceParams,
   RemoteV3DeviceSummary,
   RemoteV3GithubChallenge,
   RemoteV3HostState,
@@ -19,6 +20,7 @@ import type {
   RemoteV3HttpResponse,
   RemoteV3RemoteDesktopSession,
   RemoteV3RemoteDesktopStartParams,
+  RemoteV3RenameDeviceParams,
   RemoteV3RequestParams,
   RemoteV3RequestResult,
   RemoteV3ResetPinParams,
@@ -340,6 +342,16 @@ export class RemoteV3HostService implements IRemoteV3Service {
     // 个人账号体系：目录只展示同账号的其他 Host；本机 Host 不作为可连目标出现。
     const selfDeviceId = this.config?.deviceId;
     return (await this.client.listHosts()).filter((device) => device.deviceId !== selfDeviceId);
+  }
+
+  async renameDevice(params: RemoteV3RenameDeviceParams): Promise<void> {
+    await this.client.renameDevice(params);
+    this.options.log(`remote_v3_device_renamed id=${params.deviceId.slice(0, 8)}`);
+  }
+
+  async deleteDevice(params: RemoteV3DeleteDeviceParams): Promise<void> {
+    await this.client.deleteDevice(params);
+    this.options.log(`remote_v3_device_deleted id=${params.deviceId.slice(0, 8)}`);
   }
 
   async startRemoteDesktop(

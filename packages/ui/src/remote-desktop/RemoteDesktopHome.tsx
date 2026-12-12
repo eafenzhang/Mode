@@ -12,6 +12,7 @@ import type { RemoteDesktopQuality } from "@mode/shared/remote-desktop";
 import { DEFAULT_REMOTE_DESKTOP_QUALITY } from "@mode/shared/remote-desktop";
 import type { RemoteV3DeviceSummary } from "@mode/shared";
 import { Button } from "@/ui-foundation/adapters/button.js";
+import { toast } from "@/ui-foundation/adapters/toast.js";
 import { useModeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalTabStore } from "@/store/TabStoreProvider.js";
 import { openModeAccountDialog } from "@/lib/accountDialogNavigation.js";
@@ -107,6 +108,75 @@ export function RemoteDesktopHome({
       .then(({ controlled }) => setLocallyControlled(controlled))
       .catch(() => undefined);
   }, [platform]);
+
+  /**
+   * 重命名设备：只改展示名，不改 identityKey/凭据/授权。
+   *
+   * 用 `window.prompt` 而不是自建弹窗：本页已有一个模态（会话面），再叠一层
+   * 会与远程桌面的输入焦点抢资源；改名是一次性低频操作。
+   */
+  const renameHost = useCallback(
+    async (host: RemoteV3DeviceSummary) => {
+      if (!v3Service) return;
+      const input = window.prompt(
+        intl.formatMessage({ id: "remoteDesktop.device.renamePrompt" }, { name: host.name }),
+        host.name,
+      );
+      if (input === null) return;
+      const name = input.trim();
+      if (name === host.name) return;
+      if (name.length === 0 || name.length > 64) {
+        toast(intl.formatMessage({ id: "remoteDesktop.device.renameInvalid" }));
+        return;
+      }
+      try {
+        await v3Service.renameDevice({ deviceId: host.deviceId, name });
+        // 就地合并：目录是服务端事实，但重拉会让列表闪一次，改名不改变其他字段。
+        setHostsState((previous) =>
+          previous.status === "ok"
+            ? {
+                status: "ok",
+                hosts: previous.hosts.map((item) =>
+                  item.deviceId === host.deviceId ? { ...item, name } : item,
+                ),
+              }
+            : previous,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn(`[remote-desktop] 重命名设备失败: ${message}`);
+        toast(`${intl.formatMessage({ id: "remoteDesktop.device.renameFailed" })}：${message}`);
+      }
+    },
+    [intl, v3Service],
+  );
+
+  /** 撤销设备：服务端软删除并吊销凭据，需重新登录才能再注册——必须先确认。 */
+  const deleteHost = useCallback(
+    async (host: RemoteV3DeviceSummary) => {
+      if (!v3Service) return;
+      const confirmed = window.confirm(
+        intl.formatMessage({ id: "remoteDesktop.device.deleteConfirm" }, { name: host.name }),
+      );
+      if (!confirmed) return;
+      try {
+        await v3Service.deleteDevice({ deviceId: host.deviceId });
+        setHostsState((previous) =>
+          previous.status === "ok"
+            ? {
+                status: "ok",
+                hosts: previous.hosts.filter((item) => item.deviceId !== host.deviceId),
+              }
+            : previous,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn(`[remote-desktop] 删除设备失败: ${message}`);
+        toast(`${intl.formatMessage({ id: "remoteDesktop.device.deleteFailed" })}：${message}`);
+      }
+    },
+    [intl, v3Service],
+  );
 
   useEffect(() => {
     if (active && !sessionTarget) {
@@ -310,6 +380,8 @@ export function RemoteDesktopHome({
                 viewMode={viewMode}
                 locallyControlled={locallyControlled}
                 onConnect={connect}
+                onRename={(host) => void renameHost(host)}
+                onDelete={(host) => void deleteHost(host)}
               />
             ) : null}
           </div>

@@ -70,6 +70,17 @@ export interface RemoteV3ResetPinParams {
   deviceId: string;
 }
 
+/** 重命名账号内设备（只改展示名，服务端限制 1-64 字符）。 */
+export interface RemoteV3RenameDeviceParams {
+  deviceId: string;
+  name: string;
+}
+
+/** 撤销账号内设备（不可撤销：连带吊销该设备的凭据与全部授权关系）。 */
+export interface RemoteV3DeleteDeviceParams {
+  deviceId: string;
+}
+
 export interface RemoteV3RequestParams {
   hostDeviceId: string;
   method: string;

@@ -16,11 +16,16 @@ export function RemoteControlV3Row({
   presentation,
   locallyControlled,
   onConnect,
+  onRename,
+  onDelete,
 }: {
   host: RemoteV3DeviceSummary;
   presentation?: DeviceViewMode;
   locallyControlled: boolean;
   onConnect: (host: RemoteV3DeviceSummary) => void;
+  /** 可选：未提供时不渲染对应按钮（Web 端 v3 页有自己的行内实现）。 */
+  onRename?: (host: RemoteV3DeviceSummary) => void;
+  onDelete?: (host: RemoteV3DeviceSummary) => void;
 }) {
   const { intl } = useModeIntl();
   const canConnect = host.online && !locallyControlled;
@@ -45,27 +50,53 @@ export function RemoteControlV3Row({
         address={address}
         detail={intl.formatMessage({ id: "remoteDesktop.v3.e2ee" })}
       />
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        data-testid="remote-control-v3-open"
-        disabled={!canConnect}
-        title={
-          canConnect
-            ? undefined
-            : intl.formatMessage({
-                id: locallyControlled
-                  ? "remoteDesktop.device.reason.locally-controlled"
-                  : "remoteDesktop.v3.offline",
-              })
-        }
-        onClick={() => onConnect(host)}
-      >
-        <ShieldCheck className="size-4" aria-hidden="true" />
-        <ArrowRight className="size-4" aria-hidden="true" />
-        {intl.formatMessage({ id: "remoteDesktop.device.open" })}
-      </Button>
+      <div className="flex items-center gap-1.5">
+        {/* 改名/删除不要求设备在线：离线设备同样需要整理（改名与清理旧记录）。 */}
+        {onRename ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="remote-control-v3-rename"
+            onClick={() => onRename(host)}
+          >
+            {intl.formatMessage({ id: "remoteDesktop.device.rename" })}
+          </Button>
+        ) : null}
+        {onDelete ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-destructive"
+            data-testid="remote-control-v3-delete"
+            onClick={() => onDelete(host)}
+          >
+            {intl.formatMessage({ id: "remoteDesktop.device.delete" })}
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="remote-control-v3-open"
+          disabled={!canConnect}
+          title={
+            canConnect
+              ? undefined
+              : intl.formatMessage({
+                  id: locallyControlled
+                    ? "remoteDesktop.device.reason.locally-controlled"
+                    : "remoteDesktop.v3.offline",
+                })
+          }
+          onClick={() => onConnect(host)}
+        >
+          <ShieldCheck className="size-4" aria-hidden="true" />
+          <ArrowRight className="size-4" aria-hidden="true" />
+          {intl.formatMessage({ id: "remoteDesktop.device.open" })}
+        </Button>
+      </div>
     </RowShell>
   );
 }

@@ -11,11 +11,16 @@ export function RemoteControlDeviceList({
   viewMode,
   locallyControlled,
   onConnect,
+  onRename,
+  onDelete,
 }: {
   hosts: RemoteV3DeviceSummary[];
   viewMode: DeviceViewMode;
   locallyControlled: boolean;
   onConnect: (host: RemoteV3DeviceSummary) => void;
+  /** 由调用方提供时行内出现「重命名」；未提供则不渲染（只读场景）。 */
+  onRename?: (host: RemoteV3DeviceSummary) => void;
+  onDelete?: (host: RemoteV3DeviceSummary) => void;
 }) {
   return (
     <ul
@@ -34,6 +39,8 @@ export function RemoteControlDeviceList({
           presentation={viewMode}
           locallyControlled={locallyControlled}
           onConnect={onConnect}
+          {...(onRename ? { onRename } : {})}
+          {...(onDelete ? { onDelete } : {})}
         />
       ))}
     </ul>
