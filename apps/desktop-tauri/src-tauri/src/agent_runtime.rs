@@ -494,6 +494,18 @@ pub fn build_control_client(config: &AgentRuntimeConfig) -> Arc<AgentControlClie
                 spec.env.push((key.clone(), value.clone()));
             }
         }
+        // 随包资源根：agent 用 `MODE_HOST_RESOURCES_DIR` 定位 `agent/glm/packages` 里的
+        // 内置插件（`agent-server` 的 `plugins_seed::resources_root_from_env`）。
+        //
+        // 这个变量原本只设给 Node Host 进程，而插件播种跑在 **agent** 里——agent 是壳的
+        // 子进程、不是 Host 的子进程，所以继承不到。漏掉的后果是安装版插件市场永远空
+        // （「还没有插件源」），而开发树因为走源码插件看不出问题。
+        if let Some(resources) = &resources_dir {
+            spec.env.push((
+                "MODE_HOST_RESOURCES_DIR".to_string(),
+                resources.to_string_lossy().into_owned(),
+            ));
+        }
         Ok(spec)
     });
     let control = Arc::new(AgentControlClient::new(Arc::new(
