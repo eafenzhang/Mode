@@ -263,9 +263,27 @@ fn anthropic_tool(definition: &ModelToolDefinition) -> Value {
     Value::Object(tool)
 }
 
-/// `{base_url}` + `/v1/messages`；base_url 末尾多余的 `/` 去掉再拼（公开文档端点）。
+/// `{base_url}` + `messages` 路径。
+///
+/// **base_url 已带 `/v1` 时不能再拼一次**：多数兼容网关（如
+/// `https://amr-link.open-design.ai/v1`）的 baseURL 就写到 `/v1`，用户也是这么填的。
+/// 拼成 `/v1/v1/messages` 会直接 404——桌面端表现为「消息发出去了但永远没有回复」，
+/// 且 agent 侧只能记到 `UNKNOWN_ERROR`（HTTP 层的 404 没有结构化错误体可投影）。
+///
+/// 与 TS 侧同口径：`normalizeModelProviderBaseUrlForKind` 只剥
+/// `/v1/messages` 或 `/messages` 后缀、**不剥 `/v1`**，SDK 拿到 `…/v1` 后只追加
+/// `/messages`。这里照做：`/v1` 结尾时补 `/messages`，否则补 `/v1/messages`。
 fn messages_url(base_url: &str) -> String {
-    format!("{}/v1/messages", base_url.trim_end_matches('/'))
+    let trimmed = base_url.trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/v1") {
+        format!("{trimmed}/messages")
+    } else if lower.ends_with("/messages") {
+        // 用户直接填了完整端点：原样用，别再叠。
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/messages")
+    }
 }
 
 /// `extra_headers` 是否覆盖了某个默认头（头名按 HTTP 语义大小写不敏感比较）。
@@ -308,13 +326,26 @@ async fn stream_once(
     for (name, value) in &config.extra_headers {
         builder = builder.header(name, value);
     }
-    let response = builder
-        .send()
-        .await
-        .map_err(|error| error::transport(describe_transport(&error)))?;
+    // 诊断：这条链路此前零日志。桌面端「消息发出去永远没有回复、turn_usage 只有
+    // UNKNOWN_ERROR」时，只有这里的真实 URL 与 HTTP 状态能定位问题（实测就是
+    // baseUrl 已含 /v1 导致的双重前缀 404）。走 stderr，由 Host 转发到壳日志。
+    eprintln!(
+        "provider[anthropic] request url={url} model={}",
+        config.model
+    );
+    let response = builder.send().await.map_err(|error| {
+        let detail = describe_transport(&error);
+        eprintln!("provider[anthropic] transport error url={url} error={detail}");
+        error::transport(detail)
+    })?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
+        eprintln!(
+            "provider[anthropic] http {} url={url} body={}",
+            status.as_u16(),
+            body.chars().take(400).collect::<String>()
+        );
         return Err(status_error(status.as_u16(), &body));
     }
 
@@ -766,4 +797,47 @@ fn parse_tool_input(
             truncate(arguments)
         ))
     })
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::messages_url;
+
+    /// 回归：baseUrl 已带 `/v1` 时不能再拼一次。
+    ///
+    /// 0.0.146 实测：用户把 `https://amr-link.open-design.ai/v1` 填成 Base URL，
+    /// 旧实现拼成 `…/v1/v1/messages` → 404 → 桌面端「发消息永远没有回复」，
+    /// agent 侧只记到 `UNKNOWN_ERROR`（404 没有结构化错误体可投影）。
+    #[test]
+    fn base_url_with_v1_does_not_double_prefix() {
+        assert_eq!(
+            messages_url("https://amr-link.open-design.ai/v1"),
+            "https://amr-link.open-design.ai/v1/messages"
+        );
+        assert_eq!(
+            messages_url("https://amr-link.open-design.ai/v1/"),
+            "https://amr-link.open-design.ai/v1/messages"
+        );
+    }
+
+    #[test]
+    fn bare_base_url_gets_v1_prefix() {
+        // 官方口径：base 不含版本段时补 `/v1/messages`。
+        assert_eq!(
+            messages_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            messages_url("https://api.anthropic.com/"),
+            "https://api.anthropic.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn full_endpoint_is_used_as_is() {
+        assert_eq!(
+            messages_url("https://gw.example.com/v1/messages"),
+            "https://gw.example.com/v1/messages"
+        );
+    }
 }
