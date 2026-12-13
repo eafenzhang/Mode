@@ -16,10 +16,10 @@ use agent_protocol::v4_delta::{
 };
 use agent_protocol::v4_queries::{FileChangeItem, FileChangesResult, FileDiffHunk};
 use agent_protocol::v4_rows::{
-    AssistantTextKind, AssistantTextRow, AssistantTextState, ConversationRow, RowBase,
-    ToolCallKind, ToolCallRow, ToolCallStatus, ToolOutput, TurnFileChangeState, TurnFileChanges,
-    TurnHeaderKind, TurnHeaderRow, TurnOrigin, TurnState, UserInputKind, UserInputOrigin,
-    UserInputRow,
+    AssistantTextKind, AssistantTextRow, AssistantTextState, ConversationRow, ReasoningKind,
+    ReasoningRow, ReasoningState, RowBase, ToolCallKind, ToolCallRow, ToolCallStatus, ToolOutput,
+    TurnFileChangeState, TurnFileChanges, TurnHeaderKind, TurnHeaderRow, TurnOrigin, TurnState,
+    UserInputKind, UserInputOrigin, UserInputRow,
 };
 use agent_protocol::v4_snapshot::{
     ActionAvailability, ContextWindowUsage, CumulativeUsage, DeniedAction, GoalState, GoalStatus,
@@ -618,6 +618,11 @@ pub struct LiveDeltaState {
     pub next_row_id: u64,
     /// 当前 assistant 文本行（assistantMessageId → rowId）。
     pub text_rows: BTreeMap<String, u64>,
+    /// 当前思考过程行（assistantMessageId → rowId）。
+    ///
+    /// 与 `text_rows` 分开：同一条 assistant 消息可能先有 reasoning 再有 text，
+    /// 两者是不同的 ConversationRow，共用一个 key 会互相覆盖。
+    pub reasoning_rows: BTreeMap<String, u64>,
     /// 当前 turn（messageId → rowId 对：turnHeader/userInput）。
     pub turn_rows: Option<(String, u64, u64)>,
     /// 工具行（toolCallId → rowId）。
@@ -629,6 +634,7 @@ impl LiveDeltaState {
         Self {
             next_row_id: rows_total + 1,
             text_rows: BTreeMap::new(),
+            reasoning_rows: BTreeMap::new(),
             turn_rows: None,
             tool_rows: BTreeMap::new(),
         }
@@ -801,6 +807,43 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                                     },
                                 )));
                             }
+                        }
+                    }
+                    // 思考过程：与 `TextDelta` 同构，但落成独立的 `Reasoning` 行。
+                    // 同一条 assistant 消息可能先 reasoning 后 text，用各自的 map 跟踪行号。
+                    ModelStreamingKind::ReasoningDelta => {
+                        let message_id = payload
+                            .assistant_message_id
+                            .clone()
+                            .unwrap_or_else(|| "assistant".to_string());
+                        let delta_text = payload.delta.clone().unwrap_or_default();
+                        if !delta_text.is_empty() {
+                            match state.reasoning_rows.get(&message_id).cloned() {
+                            Some(row_id) => {
+                                deltas.push(ConversationDelta::RowDelta(RowDeltaDelta {
+                                    op: agent_protocol::v4_delta::RowDeltaOp::RowDelta,
+                                    row_id: Number::from(row_id),
+                                    path: StreamablePath::Text,
+                                    append: delta_text,
+                                }));
+                            }
+                            None => {
+                                // row_id 由 `base()` 分配（它内部递增 next_row_id），
+                                // 这里不能提前取也不能手动再 +1——否则登记的 row_id
+                                // 与行上的不一致，后续 delta 会追加到错误行。
+                                let base = state.base(&turn_id, message_id.clone(), at);
+                                let row_id = base.row_id.as_u64().unwrap_or_default();
+                                deltas.push(row_appended(ConversationRow::Reasoning(ReasoningRow {
+                                    base,
+                                    kind: ReasoningKind::Reasoning,
+                                    assistant_response_id: Some(message_id.clone()),
+                                    text: delta_text,
+                                    state: ReasoningState::Streaming,
+                                    duration_ms: None,
+                                })));
+                                state.reasoning_rows.insert(message_id.clone(), row_id);
+                            }
+                        }
                         }
                     }
                     ModelStreamingKind::ToolCall => {
@@ -1120,6 +1163,60 @@ fn row_upserted_assistant_complete(row_id: u64) -> ConversationDelta {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 回归：思考过程必须落成独立的 `Reasoning` 行。
+    ///
+    /// 此前 `event_to_deltas` 只映射 `TextDelta` / `ToolCall`，provider 即使产出
+    /// `reasoning_delta` 也会被丢弃——界面表现为「回复没有思考过程」。
+    #[test]
+    fn reasoning_delta_creates_reasoning_rows() {
+        let event = |seq: u64, delta: &str| {
+            serde_json::from_value::<SessionEvent>(json!({
+                "eventId": format!("evt_{seq}"),
+                "sessionId": "sess_1",
+                "seq": seq,
+                "timestamp": 1000 + seq as i64,
+                "type": "model.streaming",
+                "payload": {
+                    "assistantMessageId": "msg_a",
+                    "kind": "reasoning_delta",
+                    "delta": delta,
+                    "done": false
+                }
+            }))
+            .expect("model.streaming 事件")
+        };
+
+        let mut state = LiveDeltaState::from_snapshot(0);
+        let first = event_to_deltas(&event(1, "先想一想"), &mut state);
+        // 首个 delta 建行；同一 assistant 消息的后续 delta 追加到同一行。
+        let appended_row = match first.as_slice() {
+            [ConversationDelta::RowAppended(appended)] => {
+                match &appended.row {
+                    ConversationRow::Reasoning(row) => {
+                        assert_eq!(row.text, "先想一想");
+                        assert!(matches!(row.state, ReasoningState::Streaming));
+                        Some(row.base.row_id.clone())
+                    }
+                    other => panic!("期望 Reasoning 行，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望一条 row.appended，实际 {other:?}"),
+        };
+        let row_id = appended_row.expect("reasoning 行必须有 row_id");
+
+        let second = event_to_deltas(&event(2, "，再回答"), &mut state);
+        match second.as_slice() {
+            [ConversationDelta::RowDelta(delta)] => {
+                assert_eq!(delta.row_id, row_id, "第二个 delta 必须追加到同一行");
+                assert_eq!(delta.path, StreamablePath::Text);
+                assert_eq!(delta.append, "，再回答");
+            }
+            other => panic!("期望一条 row.delta，实际 {other:?}"),
+        }
+        // 思考行与文本行互不干扰。
+        assert!(state.text_rows.is_empty(), "reasoning 不应占用 text_rows");
+    }
 
     #[test]
     fn file_changes_for_turn_projects_write_parts() {
