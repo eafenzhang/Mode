@@ -703,7 +703,20 @@ impl StreamTracker {
                         "thinking 块收到了 {delta_type}（应为 thinking_delta/signature_delta）"
                     )));
                 }
-                // 已登记：没有 reasoning 变体，thinking/signature 只消费不转发。
+                // `thinking_delta` 转发为 reasoning delta；`signature_delta` 只是回放凭据，
+                // 不转发（它不是给人看的内容，且与会话续跑无关——本实现不重放 thinking）。
+                if delta_type == "thinking_delta" {
+                    if let Some(text) = optional_str(delta, "thinking")? {
+                        if !text.is_empty() {
+                            send_delta(
+                                deltas,
+                                ModelDelta::Reasoning {
+                                    text: text.to_string(),
+                                },
+                            )?;
+                        }
+                    }
+                }
                 Ok(())
             }
             BlockState::ToolUse {

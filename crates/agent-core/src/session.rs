@@ -1339,6 +1339,8 @@ impl Session {
                 let mut provider_result: Option<Result<ModelResponse, ProviderError>> = None;
                 let mut delta_channel_open = true;
                 let mut text = String::new();
+                // 思考过程与正文分开累积：落库时是独立的 reasoning part。
+                let mut reasoning = String::new();
                 let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
                 // 请求计数在**观察到该请求真的开始**时才 +1（第一个 delta 或 provider
                 // 应答）：pause 落在 provider 请求发出之前时 `model_request_count` 是 0
@@ -1367,6 +1369,7 @@ impl Session {
                                         &turn_id,
                                         delta,
                                         &mut text,
+                                        &mut reasoning,
                                         &mut tool_calls,
                                         sink,
                                     );
@@ -1399,7 +1402,14 @@ impl Session {
                         model_requests += 1;
                     }
                     output_committed = true;
-                    self.absorb_model_delta(&turn_id, delta, &mut text, &mut tool_calls, sink);
+                    self.absorb_model_delta(
+                        &turn_id,
+                        delta,
+                        &mut text,
+                        &mut reasoning,
+                        &mut tool_calls,
+                        sink,
+                    );
                 }
                 if counts_toward_rounds && !attempt_counted {
                     model_requests += 1;
@@ -1673,11 +1683,15 @@ impl Session {
         turn_id: &str,
         delta: ModelDelta,
         text: &mut String,
+        reasoning: &mut String,
         tool_calls: &mut Vec<ToolCallRequest>,
         sink: &mut dyn EventSink,
     ) {
         match &delta {
             ModelDelta::Text { text: chunk } => text.push_str(chunk),
+            // 思考过程单独累积：不并入本轮回复正文（`text` 只收 `Text`），
+            // 否则「先思考再回答」的模型会把两段内容粘在一起。
+            ModelDelta::Reasoning { text: chunk } => reasoning.push_str(chunk),
             ModelDelta::ToolCall {
                 tool_call_id,
                 tool_name,
@@ -1717,6 +1731,21 @@ impl Session {
                 done: Some(false),
                 input: None,
                 kind: ModelStreamingKind::TextDelta,
+                part_id: None,
+                provider_executed: None,
+                tool_call_id: None,
+                tool_name: None,
+                extra: ExtraFields::new(),
+            },
+            // 思考过程走 `reasoning_delta`：协议与 UI 早已就绪（`ModelStreamingKind`
+            // 有 ReasoningStart/Delta/End，v4 apply 也认 `kind: "reasoning"`），
+            // 此前只是 provider 侧不产出。
+            ModelDelta::Reasoning { text } => ModelStreamingPayload {
+                assistant_message_id,
+                delta: Some(text.clone()),
+                done: Some(false),
+                input: None,
+                kind: ModelStreamingKind::ReasoningDelta,
                 part_id: None,
                 provider_executed: None,
                 tool_call_id: None,

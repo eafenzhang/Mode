@@ -85,6 +85,14 @@ pub enum ModelDelta {
     Text {
         text: String,
     },
+    /// 思考过程增量（Anthropic `thinking_delta`、其它 provider 的 reasoning 字段）。
+    ///
+    /// 与 `Text` 分开而不是混进同一条流：UI 需要把思考折叠在可展开区域里，
+    /// 且它不参与「本轮回复正文」的拼接（`text` 累积只认 `Text`）。
+    /// `signature_delta` 不映射——那是 Anthropic 的回放凭据，不是给人看的内容。
+    Reasoning {
+        text: String,
+    },
     ToolInputStart {
         tool_call_id: String,
         tool_name: String,

@@ -90,6 +90,7 @@ async fn tool_call_deltas_follow_the_observed_order() {
         .iter()
         .map(|delta| match delta {
             ModelDelta::Text { .. } => "text",
+            ModelDelta::Reasoning { .. } => "reasoning",
             ModelDelta::ToolInputStart { .. } => "tool_input_start",
             ModelDelta::ToolInputDelta { .. } => "tool_input_delta",
             ModelDelta::ToolInputEnd { .. } => "tool_input_end",

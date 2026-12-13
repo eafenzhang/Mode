@@ -486,7 +486,7 @@ async fn text_stream_emits_deltas_usage_and_stop_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn thinking_blocks_are_consumed_but_not_forwarded() {
+async fn thinking_blocks_are_forwarded_as_reasoning_deltas() {
     let chunks = vec![
         event_sse(
             "message_start",
@@ -537,14 +537,20 @@ async fn thinking_blocks_are_consumed_but_not_forwarded() {
         tx,
     )
     .await
-    .expect("thinking 块只消费不转发，流仍成功");
+    .expect("thinking 块转发为 reasoning delta，流仍成功");
 
-    // 已登记：ModelDelta 没有 reasoning 变体，thinking/signature 不产出 delta。
+    // `thinking_delta` → `ModelDelta::Reasoning`（落库为 reasoning part）；
+    // `signature_delta` 是 Anthropic 的回放凭据，不是给人看的内容，不转发。
     assert_eq!(
         collect_deltas(&mut rx),
-        vec![ModelDelta::Text {
-            text: "答案".to_string()
-        }]
+        vec![
+            ModelDelta::Reasoning {
+                text: "先想一想".to_string()
+            },
+            ModelDelta::Text {
+                text: "答案".to_string()
+            },
+        ]
     );
     assert_eq!(response.usage.input_tokens, 9);
     assert_eq!(response.usage.output_tokens, 6);
