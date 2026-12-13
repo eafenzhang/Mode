@@ -11,8 +11,17 @@ export function isClientCredentialFailure(error: unknown): boolean {
   return error instanceof Error && /4002|invalid device credential/u.test(error.message);
 }
 
-/** 日志用的短原因：不把完整响应体写进日志。 */
+/**
+ * 日志用的短原因。
+ *
+ * 带上服务端的错误文案：`http_401` 单独出现时无法区分「token 过期」「设备被撤销」
+ * 「账号不匹配」——这三种的恢复动作完全不同。文案来自服务端的 `{error:{message}}`，
+ * 是给人看的诊断信息，不含 token 本身（凭据从不进响应体）。
+ */
 export function describeFailure(error: unknown): string {
-  if (error instanceof RemoteV3ApiError) return `http_${error.status}`;
+  if (error instanceof RemoteV3ApiError) {
+    const detail = error.message.trim().slice(0, 80);
+    return detail ? `http_${error.status} ${detail}` : `http_${error.status}`;
+  }
   return error instanceof Error ? error.message.slice(0, 60) : "unknown";
 }

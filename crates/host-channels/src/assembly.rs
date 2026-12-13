@@ -613,7 +613,10 @@ pub fn service_channel_names() -> Vec<&'static str> {
         MODEL_SELECTION_CHANNEL,
         MODE_SESSION_CHANNEL,
         PROVIDER_SETTINGS_CHANNEL,
-        REMOTE_CHANNEL,
+        // `REMOTE_CHANNEL` 不在批量名单里：壳内 `RemoteTransportRouter` 只注册了 `lan`，
+        // 而 Node 侧 `remoteWorkspaceService` 支持 lan + v3 + ssh/wsl/docker。
+        // 壳内接管会让 v3（Noise 未落地）与 SSH/WSL/Docker 直接报错，是能力倒退。
+        // v3 的 Noise 传输在 Rust 落地前，该频道留给 Node。
         ORCAROUTER_CHANNEL,
         ONBOARDING_RECORD_CHANNEL,
         PLUGIN_MANAGEMENT_CHANNEL,

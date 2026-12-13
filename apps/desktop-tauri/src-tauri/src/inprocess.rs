@@ -33,7 +33,7 @@ use host_channels::{
     MEDIA_PREVIEW_CHANNEL,
     MEMORY_CHANNEL, MODE_AGENT_CHANNEL, MODE_TASK_CHANNEL, PLUGIN_SYNC_CHANNEL, SETTING_CHANNEL,
     SETTINGS_SYNC_CHANNEL, SKILLS_CHANNEL, SKILL_SYNC_CHANNEL, SUBAGENTS_CHANNEL, SYSTEM_CHANNEL,
-    REMOTE_CHANNEL, TERMINAL_CHANNEL, USAGE_STATS_CHANNEL, WINDOW_CONTROLLER_CHANNEL,
+    TERMINAL_CHANNEL, USAGE_STATS_CHANNEL, WINDOW_CONTROLLER_CHANNEL,
 };
 use rpc_host::{ChannelServer, FrameRoute, FrameRouter, LocalScopeRegistry};
 use std::sync::Arc as StdArc;
@@ -115,7 +115,11 @@ fn is_owned_channel(name: &str) -> bool {
             | MODE_AGENT_CHANNEL
             | HOOKS_CHANNEL
             | TERMINAL_CHANNEL
-            | REMOTE_CHANNEL
+            // `REMOTE_CHANNEL` 刻意不在此列：壳内 `RemoteTransportRouter` 只注册了
+            // `lan`（`assembly.rs` 的 16.4d 首切），而 Node 侧 `remoteWorkspaceService`
+            // 支持 **lan + v3 + ssh/wsl/docker** 四类目标。壳内接管会让 v3 直接报
+            // 「需要 Noise 端到端传输（未落地）」、SSH/WSL/Docker 报「传输未落地」，
+            // 是能力倒退。v3 的 Noise 传输在 Rust 落地前，该频道留给 Node。
     )
 }
 
@@ -159,7 +163,8 @@ fn default_owned_channels() -> Vec<String> {
         AGENT_HEALTH_CHANNEL,
         HOOKS_CHANNEL,
         TERMINAL_CHANNEL,
-        REMOTE_CHANNEL,
+        // 同 `is_owned_channel`：v3/SSH/WSL/Docker 的传输只在 Node 侧实现，
+        // 壳内接管会退化成「只有 lan 可用」。
         MODE_AGENT_CHANNEL,
     ]
     .into_iter()
