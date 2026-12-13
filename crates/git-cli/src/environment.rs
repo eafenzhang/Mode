@@ -59,6 +59,8 @@ fn can_execute(candidate: &str, env: &[(String, Option<String>)]) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // 探测 `git --version` 同样会弹控制台：这一步在启动期就会跑多次。
+    crate::without_console_window(&mut command);
     for (name, value) in env {
         match value {
             Some(value) => {

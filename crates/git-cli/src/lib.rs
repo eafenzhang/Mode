@@ -10,6 +10,26 @@ mod environment;
 mod helpers;
 mod types;
 
+/// 桌面壳拉起 `git.exe` 时不能弹控制台窗口。
+///
+/// `git.exe` 是**控制台子系统程序**，而壳是 GUI 进程：直接 spawn 会让 Windows
+/// 为它新建一个控制台——表现就是启动/切换工作区时「命令行窗口一闪而过」。
+/// 与 `sidecar-host`、`agent-process`、`agent-tools` 的既有做法同口径。
+///
+/// 注意只设 `Stdio::null()/piped()` 不够：那只重定向流，仍会分配控制台。
+pub(crate) fn without_console_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 pub use command::{GitCommandExecutionOptions, GitCommandExecutionResult, GitCommandProvider};
 pub use config::{
     git_binary_candidates, git_command_env, git_null_device_path, is_path_in_workspace_scope,

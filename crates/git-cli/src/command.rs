@@ -101,6 +101,9 @@ impl GitCommandProvider {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // 每次 git 调用（status/branch/diff 等）都会开一次控制台窗口，
+        // 未加此标志时桌面端表现为命令行窗口连续闪烁。
+        crate::without_console_window(&mut command);
         for (name, value) in git_command_env() {
             match value {
                 Some(value) => {
@@ -296,6 +299,7 @@ fn force_kill_child(child: &Child) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::without_console_window(&mut command);
         if let Ok(mut killer) = command.spawn() {
             let deadline = Instant::now() + Duration::from_millis(WINDOWS_TASKKILL_TIMEOUT_MS);
             loop {

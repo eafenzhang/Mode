@@ -365,10 +365,20 @@ fn os_release() -> &'static str {
         if std::env::consts::OS != "windows" {
             return String::new();
         }
-        let output = std::process::Command::new("cmd")
-            .args(["/c", "ver"])
-            .output()
-            .ok();
+        // `cmd /c ver` 是控制台程序：壳是 GUI 进程，直接跑会闪一个命令行窗口。
+        #[cfg(windows)]
+        let output = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut command = std::process::Command::new("cmd");
+            command
+                .args(["/c", "ver"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+        };
+        #[cfg(not(windows))]
+        let output: Option<std::process::Output> = None;
         let Some(output) = output else {
             return String::new();
         };
