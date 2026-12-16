@@ -74,7 +74,9 @@ test("Web 账号登录注册设备，401 时刷新 token 后重试目录", async
       refreshCalls += 1;
       return json({ accessToken: "access-2", refreshToken: "refresh-2" });
     }
-    if (url.endsWith("/api/v1/devices") && !init?.method) {
+    // GET 判据要与时对齐：`webGet` 显式传 `method: "GET"`，不能再靠 `!init?.method`
+    //（裸 fetch 时代 GET 没有 method 字段）。两种形态都接受。
+    if (url.endsWith("/api/v1/devices") && (init?.method ?? "GET") === "GET") {
       listCalls += 1;
       if (listCalls === 1) return json({ error: { message: "expired" } }, 401);
       return json({

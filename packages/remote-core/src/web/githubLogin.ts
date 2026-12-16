@@ -1,5 +1,6 @@
 import type { WebDeviceProfile } from "./accountTypes.js";
 import { readWebError, readWebJson } from "./accountSupport.js";
+import { WEB_POLL_TIMEOUT_MS, webRequestFetch } from "./webRequest.js";
 
 export type WebGithubChallenge =
   | {
@@ -43,11 +44,11 @@ interface LoginContext {
 export async function startGithubDeviceLogin(input: LoginContext): Promise<WebGithubChallenge> {
   // fetch 不能作为对象方法调用：浏览器里 `this` 会变成普通对象触发 Illegal invocation。
   const { serverUrl, fetchImpl } = input;
-  const response = await fetchImpl(`${serverUrl}/api/v1/auth/github/device/start`, {
+  const response = await webRequestFetch(fetchImpl, `${serverUrl}/api/v1/auth/github/device/start`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{}",
-  });
+  }, { timeoutMs: WEB_POLL_TIMEOUT_MS, retries: 0 });
   const body = await readWebJson(response);
   if (!response.ok) {
     throw new WebApiError(response.status, readWebError(body, "GitHub Device Flow 启动失败"));
@@ -74,11 +75,11 @@ export async function startGithubOAuthLogin(
   input: LoginContext & { returnUrl?: string },
 ): Promise<WebGithubChallenge | null> {
   const { serverUrl, fetchImpl } = input;
-  const response = await fetchImpl(`${input.serverUrl}/api/v1/auth/github/oauth/start`, {
+  const response = await webRequestFetch(fetchImpl, `${input.serverUrl}/api/v1/auth/github/oauth/start`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(input.returnUrl ? { returnUrl: input.returnUrl } : {}),
-  });
+  }, { timeoutMs: WEB_POLL_TIMEOUT_MS, retries: 0 });
   if (response.status === 503) return null;
   const body = await readWebJson(response);
   if (!response.ok) {
@@ -109,11 +110,11 @@ export async function pollGithubOAuthLogin(
   },
 ): Promise<WebGithubPoll> {
   const { fetchImpl } = input;
-  const response = await fetchImpl(`${input.serverUrl}/api/v1/auth/github/oauth/poll`, {
+  const response = await webRequestFetch(fetchImpl, `${input.serverUrl}/api/v1/auth/github/oauth/poll`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ state: input.state, pollToken: input.pollToken }),
-  });
+  }, { timeoutMs: WEB_POLL_TIMEOUT_MS, retries: 0 });
   const body = await readWebJson(response);
   if (!response.ok) {
     throw new WebApiError(response.status, readWebError(body, "GitHub OAuth 轮询失败"));
@@ -141,11 +142,11 @@ export async function pollGithubDeviceLogin(
   },
 ): Promise<WebGithubPoll> {
   const { fetchImpl } = input;
-  const response = await fetchImpl(`${input.serverUrl}/api/v1/auth/github/device/poll`, {
+  const response = await webRequestFetch(fetchImpl, `${input.serverUrl}/api/v1/auth/github/device/poll`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ deviceCode: input.deviceCode }),
-  });
+  }, { timeoutMs: WEB_POLL_TIMEOUT_MS, retries: 0 });
   const body = await readWebJson(response);
   if (!response.ok) {
     throw new WebApiError(response.status, readWebError(body, "GitHub Device Flow 轮询失败"));

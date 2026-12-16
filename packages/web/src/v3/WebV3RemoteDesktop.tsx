@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createWebRemoteDesktopSession, type WebRemoteDesktopSession } from "@mode/client";
 import type { WebControlLink } from "@mode/remote-core/web";
+import type { V3TransportLabel } from "./v3TransportLabel.js";
 import {
   DEFAULT_REMOTE_DESKTOP_QUALITY,
   type RemoteDesktopCodec,
@@ -20,16 +21,34 @@ export function WebV3RemoteDesktop({
   link,
   hostDeviceId,
   deviceName,
+  transportLabel,
   onExit,
 }: {
   link: WebControlLink;
   hostDeviceId: string;
   deviceName: string;
+  /** 传输展示（含 turn）：状态条按远端真实选路渲染，见 remote-control-v3 §5.2.1。 */
+  transportLabel: V3TransportLabel;
   onExit: () => void;
 }) {
   const [quality, setQuality] = useState<RemoteDesktopQuality>(DEFAULT_REMOTE_DESKTOP_QUALITY);
+  // 路径定性在建链后异步到达：轮询 label 比把非 React 状态强行接成 state 更简单，
+  // 且只在会话已建立后消费，不会在未选路时显示错误档位。
+  const [transport, setTransport] = useState<string | undefined>(() => {
+    const initial = transportLabel.transport();
+    return initial === null ? undefined : transportLabel.label();
+  });
   const sessionRef = useRef<WebRemoteDesktopSession | null>(null);
   const listenersRef = useRef(new Set<(event: RemoteDesktopSessionEvent) => void>());
+
+  useEffect(() => {
+    // 500ms 足够感知定性的到达（探测本身 ≤250ms），又不会造成可见延迟。
+    const timer = setInterval(() => {
+      const next = transportLabel.label();
+      setTransport((current) => (current === next ? current : next));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [transportLabel]);
 
   const platform = useMemo(
     () => ({
@@ -89,6 +108,7 @@ export function WebV3RemoteDesktop({
           serverId={hostDeviceId}
           deviceName={deviceName}
           quality={quality}
+          {...(transport === undefined ? {} : { transport })}
           onQualityChange={setQuality}
           onExit={onExit}
           platform={platform}

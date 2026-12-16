@@ -19,6 +19,7 @@ import {
   type WebGithubChallenge,
   type WebGithubPoll,
 } from "./githubLogin.js";
+import { WEB_PEER_GET_TIMEOUT_MS, webGet, webMutate, webRequestFetch } from "./webRequest.js";
 
 export type { WebGithubChallenge, WebGithubPoll } from "./githubLogin.js";
 export { WebApiError } from "./githubLogin.js";
@@ -30,7 +31,7 @@ export async function exchangeGithubAccessToken(
   accessToken: string,
   fetchImpl: typeof fetch,
 ): Promise<string> {
-  const response = await fetchImpl(`${normalizeWebServerUrl(serverUrl)}/api/v1/auth/github`, {
+  const response = await webMutate(fetchImpl, `${normalizeWebServerUrl(serverUrl)}/api/v1/auth/github`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ accessToken, clientLabel: "web" }),
@@ -156,7 +157,9 @@ export class WebAccountClient {
     if (trimmed.length === 0 || trimmed.length > 64) {
       throw new Error("名称必须是 1-64 个字符");
     }
-    const response = await fetchImpl(
+    // PATCH 只改展示名，幂等，允许重试一次。
+    const response = await webRequestFetch(
+      fetchImpl,
       `${profile.serverUrl}/api/v1/devices/${encodeURIComponent(deviceId)}`,
       {
         method: "PATCH",
@@ -186,7 +189,9 @@ export class WebAccountClient {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const profile = await this.ensureProfile();
     if (!profile.accessToken) throw new Error("Web 设备尚未登录");
-    const response = await fetchImpl(
+    // DELETE 幂等（服务端软删），重试安全。
+    const response = await webRequestFetch(
+      fetchImpl,
       `${profile.serverUrl}/api/v1/devices/${encodeURIComponent(deviceId)}`,
       {
         method: "DELETE",
@@ -258,7 +263,7 @@ export class WebAccountClient {
     sessionToken: string,
     fetchImpl: typeof fetch,
   ): Promise<WebDeviceProfile> {
-    const response = await fetchImpl(`${profile.serverUrl}/api/v1/devices`, {
+    const response = await webMutate(fetchImpl, `${profile.serverUrl}/api/v1/devices`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -287,7 +292,8 @@ export class WebAccountClient {
     fetchImpl: typeof fetch,
   ): Promise<WebDeviceProfile> {
     if (!profile.refreshToken) throw new Error("refresh token 缺失，请重新登录");
-    const response = await fetchImpl(`${profile.serverUrl}/api/v1/devices/refresh`, {
+    // refresh token 单次消费：重发同一 token 会被判重放并撤销整个 family。
+    const response = await webMutate(fetchImpl, `${profile.serverUrl}/api/v1/devices/refresh`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ deviceId: profile.deviceId, refreshToken: profile.refreshToken }),
@@ -309,8 +315,10 @@ export class WebAccountClient {
     let profile = await this.ensureProfile();
     if (!profile.accessToken) throw new Error("Web 设备尚未登录");
     const send = async (accessToken: string) => {
-      const response = await fetchImpl(`${profile.serverUrl}${path}`, {
-        method: init.method ?? "GET",
+      const method = init.method ?? "GET";
+      const send_ = method === "GET" ? webGet : webMutate;
+      const response = await send_(fetchImpl, `${profile.serverUrl}${path}`, {
+        method,
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${accessToken}`,
@@ -337,9 +345,12 @@ export class WebAccountClient {
     accessToken: string,
     fetchImpl: typeof fetch,
   ): Promise<WebDeviceSummary[]> {
-    const response = await fetchImpl(`${serverUrl}/api/v1/devices`, {
-      headers: { authorization: `Bearer ${accessToken}` },
-    });
+    const response = await webGet(
+      fetchImpl,
+      `${serverUrl}/api/v1/devices`,
+      { headers: { authorization: `Bearer ${accessToken}` } },
+      { timeoutMs: WEB_PEER_GET_TIMEOUT_MS },
+    );
     const body = await readWebJson(response);
     if (!response.ok)
       throw new WebApiError(response.status, readWebError(body, "读取设备目录失败"));

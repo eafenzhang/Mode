@@ -27,6 +27,7 @@ import { openGitHubAuthorization } from "./githubAuthorizationPopup.js";
 import { useV3FocusRefresh } from "./useV3FocusRefresh.js";
 import { useV3DeviceActions } from "./useV3DeviceActions.js";
 import { V3DeviceListSection } from "./V3DeviceListSection.js";
+import { createV3TransportLabel, type V3TransportLabel } from "./v3TransportLabel.js";
 
 const credentialStore = createWebCredentialStore();
 
@@ -56,6 +57,8 @@ export function WebV3Page() {
     link: WebControlLink;
     hostDeviceId: string;
     name: string;
+    /** 传输展示（含 turn）；桌面会话面用它渲染状态条。 */
+    transportLabel: V3TransportLabel;
   } | null>(null);
 
   const refreshAccounts = useCallback(async () => {
@@ -165,15 +168,14 @@ export function WebV3Page() {
     setBusy(true);
     setError("");
     setTestResult("正在建立工作区隧道…");
-    let transport = "未知";
+    const transportLabel = createV3TransportLabel();
     const link = new WebControlLink({
       serverUrl: active.serverUrl,
       deviceId: active.deviceId,
       accessToken: active.accessToken,
       identity: importWebIdentity(active.privateKey),
-      onTransport: (selected) => {
-        transport = selected;
-      },
+      onTransport: transportLabel.onTransport,
+      onPathDiagnostics: transportLabel.onPathDiagnostics,
     });
     try {
       await link.start();
@@ -183,7 +185,7 @@ export function WebV3Page() {
       const workspace = await openWebWorkspace({ link, hostDeviceId: host.deviceId });
       try {
         const info = await workspace.services.systemService.info();
-        setTestResult(`传输：${transport}\n${JSON.stringify(info, null, 2)}`);
+        setTestResult(`传输：${transportLabel.label()}\n${JSON.stringify(info, null, 2)}`);
       } finally {
         workspace.dispose();
       }
@@ -216,16 +218,25 @@ export function WebV3Page() {
     setBusy(true);
     setError("");
     setTestResult("");
+    const transportLabel = createV3TransportLabel();
     const link = new WebControlLink({
       serverUrl: active.serverUrl,
       deviceId: active.deviceId,
       accessToken: active.accessToken,
       identity: importWebIdentity(active.privateKey),
+      onTransport: transportLabel.onTransport,
+      onPathDiagnostics: transportLabel.onPathDiagnostics,
     });
     try {
       await link.start();
       await link.connect(host.deviceId);
-      setRdTarget({ link, hostDeviceId: host.deviceId, name: host.name });
+      // 传给桌面会话面：状态条按远端真实选路展示（含 turn）。
+      setRdTarget({
+        link,
+        hostDeviceId: host.deviceId,
+        name: host.name,
+        transportLabel,
+      });
     } catch (caught) {
       link.close();
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -240,15 +251,14 @@ export function WebV3Page() {
     setBusy(true);
     setError("");
     setTestResult("正在建立 Noise 通道…");
-    let transport = "未知";
+    const transportLabel = createV3TransportLabel();
     const link = new WebControlLink({
       serverUrl: active.serverUrl,
       deviceId: active.deviceId,
       accessToken: active.accessToken,
       identity: importWebIdentity(active.privateKey),
-      onTransport: (selected) => {
-        transport = selected;
-      },
+      onTransport: transportLabel.onTransport,
+      onPathDiagnostics: transportLabel.onPathDiagnostics,
     });
     try {
       await link.start();
@@ -264,7 +274,7 @@ export function WebV3Page() {
         });
         connection.send({ v: 1, type: "rpc.request", id, method: "remote.host.info", params: {} });
       });
-      setTestResult(`传输：${transport}\n${JSON.stringify(response, null, 2)}`);
+      setTestResult(`传输：${transportLabel.label()}\n${JSON.stringify(response, null, 2)}`);
       connection.close();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -288,6 +298,7 @@ export function WebV3Page() {
           link={rdTarget.link}
           hostDeviceId={rdTarget.hostDeviceId}
           deviceName={rdTarget.name}
+          transportLabel={rdTarget.transportLabel}
           onExit={() => {
             rdTarget.link.close();
             setRdTarget(null);
