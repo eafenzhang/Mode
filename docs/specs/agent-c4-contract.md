@@ -993,6 +993,27 @@ agent 经 `ProtocolPermissionHandler` 发出 `interaction/requestPermission` 反
 `state.updated.pendingInteractions[0].payload.kind === "permission"`，
 UI 弹出审批框；批准后该数组变空且工具继续执行。
 
+### 5.9e `tool_usage.status` 的合法值（2026-12-17）
+
+**背景（P1 缺陷）**：`persist_assistant_step` 给「未完成的工具调用」写
+`status: "pending"`，而生产 DDL 的 CHECK 只接受
+`('running','completed','error','cancelled')`。INSERT 失败后界面弹出
+「会话库 SQLite 失败：CHECK constraint failed: status in (...）」——审批通过
+之后 turn 收尾时报这条（实测）。
+
+**规则**：
+
+- 未完成的工具调用记 `running`；`pending` 只属于 part JSON 里的 UI 状态机，
+  不是 `tool_usage` 的合法列值。
+- 四个合法值：`running` / `completed` / `error` / `cancelled`。
+
+**测试基线的重要限制**：`crates/session-store/tests/common/mod.rs` 的
+`create_baseline_database` 从 `sqlite-schema-baseline.json` 的**列快照**重建表，
+`table_ddl` 只保留列/主键/默认值，**丢弃 CHECK 约束**。因此用基线库测
+「CHECK 会拒绝非法值」永远是绿的——这正是上面那个 bug 逃过单测的原因。
+需要验证约束的用例必须用 `SessionStore::open`（文件不存在时跑迁移）得到
+生产 DDL，见 `crud.rs::tool_usage_status_only_accepts_the_four_schema_values`。
+
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 
 oracle 工具声明逐字（`TodoWrite`/`TodoRead`/`ExitPlanMode`）：

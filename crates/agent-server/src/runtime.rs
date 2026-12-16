@@ -6018,10 +6018,16 @@ impl TurnRecorder {
         self.last_step_usage = None;
 
         for call in &step.tools {
+            // `tool_usage.status` 的 CHECK 只收 running/completed/error/cancelled
+            // （`migrations.rs` 的 tool_usage DDL）。未完成的工具调用必须记
+            // `running`——写成 `"pending"` 会让整行 INSERT 违反约束并失败，
+            // 界面表现为「会话库 SQLite 失败：CHECK constraint failed」（实测：
+            // 审批通过后 turn 收尾时报这条）。part JSON 里的 `"pending"` 是另一回
+            // 事（UI 状态机），与本列无关。
             let (status, error_message) = match &call.outcome {
                 Some(Ok(_)) => ("completed", None),
                 Some(Err(message)) => ("error", Some(message.clone())),
-                None => ("pending", None),
+                None => ("running", None),
             };
             let started = call.started_at.unwrap_or(self.turn_started_at.max(1));
             let finished = call.finished_at.unwrap_or(now);

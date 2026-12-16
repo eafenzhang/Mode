@@ -585,3 +585,61 @@ fn entries_roundtrip_and_put_entry_replaces_same_id() {
     // 空会话没有条目。
     assert!(store.entries("s-absent").expect("空条目").is_empty());
 }
+
+
+
+/// `tool_usage.status` 只接受 running/completed/error/cancelled。
+///
+/// 2026-12-17 实测缺陷：`persist_assistant_step` 给「未完成的工具调用」写了
+/// `"pending"`，INSERT 违反生产 CHECK 约束，界面弹出
+/// 「会话库 SQLite 失败：CHECK constraint failed: status in (...）」。
+/// 未完成必须记 `running`。
+///
+/// **为什么这个测试必须用生产 DDL 建库**：`create_baseline_database` 从
+/// `sqlite-schema-baseline.json` 的列快照重建表，`table_ddl` 只保留列/主键，
+/// **丢弃 CHECK 约束**。用基线库测这条约束会永远绿——这正是上面那个 bug 逃过
+/// 单测的原因。这里直接用 `migration_definitions()` 的 `create_sql`（生产建库
+/// 语句）验证，schema 改了这里就必须跟着改。
+#[test]
+fn tool_usage_status_only_accepts_the_four_schema_values() {
+    let root = TempRoot::new("crud-tool-status-prod-ddl");
+    let db_path = root.db_path();
+    // 文件不存在时 `open` 会跑迁移建库——得到的是**生产 DDL**（含 CHECK），
+    // 不是 baseline 重建的宽松表。
+    let store = SessionStore::open(&db_path).expect("打开并迁移测试库");
+    store
+        .create_session(sample_session("s1", r"C:\ws\a", 100, false))
+        .expect("写入 session");
+
+    // 非法状态：必须被 CHECK 拒绝（这正是线上报错的那一条）。
+    let rejected = store.record_tool_usage(ToolUsageRecord {
+        id: "tu-pending".to_owned(),
+        session_id: "s1".to_owned(),
+        tool_call_id: "call-pending".to_owned(),
+        tool_name: "Write".to_owned(),
+        started_at: 10,
+        status: "pending".to_owned(),
+        ..ToolUsageRecord::default()
+    });
+    assert!(
+        rejected.is_err(),
+        "status='pending' 必须被生产 CHECK 拒绝——若这里变绿，要么 schema 放宽了，\
+         要么写入值被改回了非法集合"
+    );
+
+    // 四个合法状态都能写入。
+    for (index, status) in ["running", "completed", "error", "cancelled"].iter().enumerate() {
+        store
+            .record_tool_usage(ToolUsageRecord {
+                id: format!("tu-{index}"),
+                session_id: "s1".to_owned(),
+                tool_call_id: format!("call-{index}"),
+                tool_name: "Write".to_owned(),
+                started_at: 10 + index as i64,
+                status: (*status).to_owned(),
+                ..ToolUsageRecord::default()
+            })
+            .unwrap_or_else(|error| panic!("status='{status}' 应被接受，实际 {error}"));
+    }
+    assert_eq!(count_rows(&db_path, "tool_usage"), 4);
+}
