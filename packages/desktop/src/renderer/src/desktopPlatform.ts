@@ -19,6 +19,51 @@ export function isTauriRendererRuntime(): boolean {
   );
 }
 
+const RENDERER_DEVICE_ID_KEY = "mode:renderer-device-id";
+
+let cachedRendererDeviceId: string | null = null;
+
+/**
+ * 本 renderer 的稳定设备 ID。
+ *
+ * 三级来源，按稳定性从高到低：
+ * 1. 壳注入的 `__MODE_DEVICE_ID__`（Electron 线由 preload 提供）；
+ * 2. localStorage 持久化的随机 ID（Tauri 线：壳没有注入，也没有对应命令）；
+ * 3. 进程内随机（隐私模式等 localStorage 不可用时，至少保证同进程内一致）。
+ *
+ * 为什么必须持久化：调用方（`setStreamClientId`）把它并入 client id，用于
+ * owner/observer 过滤与跨窗口去重。每次启动变化会让这些判断在重启后全部漂移，
+ * 而「同一次会话内稳定」不足以覆盖该语义。
+ *
+ * 注意 `__MODE_DEVICE_ID__` 的声明在 `globals.d.ts` 里，但**没有任何写入方**；
+ * 这里保留它是为了将来壳侧接通时自动生效，而不是让空值静默传播。
+ */
+function resolveRendererDeviceId(): string {
+  if (cachedRendererDeviceId !== null) return cachedRendererDeviceId;
+
+  const injected = (globalThis as { __MODE_DEVICE_ID__?: unknown }).__MODE_DEVICE_ID__;
+  if (typeof injected === "string" && injected.trim().length > 0) {
+    cachedRendererDeviceId = injected.trim();
+    return cachedRendererDeviceId;
+  }
+
+  try {
+    const stored = globalThis.localStorage?.getItem(RENDERER_DEVICE_ID_KEY);
+    if (stored !== null && stored.trim().length > 0) {
+      cachedRendererDeviceId = stored.trim();
+      return cachedRendererDeviceId;
+    }
+    const generated = globalThis.crypto.randomUUID();
+    globalThis.localStorage?.setItem(RENDERER_DEVICE_ID_KEY, generated);
+    cachedRendererDeviceId = generated;
+    return cachedRendererDeviceId;
+  } catch {
+    // localStorage 不可用（隐私模式/被禁用）：退回进程内随机，保证不返回空串。
+    cachedRendererDeviceId = globalThis.crypto.randomUUID();
+    return cachedRendererDeviceId;
+  }
+}
+
 export function createDesktopPlatform(options: {
   isLocalDevelopmentRuntime: boolean;
   /**
@@ -67,10 +112,26 @@ export function createDesktopPlatform(options: {
     // 远程工作区（LR-4）：connect/bind/dispose 与事件订阅集中在 helper 里。
     ...createDesktopRemotePlatformBridge({ getRemoteService: resolveRemoteService }),
     // 窗口行为类设置（关闭隐藏到托盘）同步给壳：壳是唯一执行者且不读业务存储。
-    isDockerAvailable: () => window.mode.isDockerAvailable(),
-    listWSLDistros: () => window.mode.listWSLDistros(),
-    listDockerContainers: () => window.mode.listDockerContainers(),
-    listSSHConfigAliases: () => window.mode.listSSHConfigAliases(),
+    // SSH/WSL/Docker 目标发现：Tauri 壳的 `window.mode.*` 是显式拒绝桩
+    // （`crates/sidecar-host/src/window_mode.ts` 的 `REJECTING_REQUIRED`），
+    // 因此必须委托 Host 的 `remote` 频道；Electron 线没有 Host 服务时回落 main IPC。
+    // 这与 lan-access / remote-desktop 的委托策略一致（LR-1/LR-2）。
+    isDockerAvailable: () => {
+      const remote = resolveRemoteService();
+      return remote ? remote.isDockerAvailable() : window.mode.isDockerAvailable();
+    },
+    listWSLDistros: () => {
+      const remote = resolveRemoteService();
+      return remote ? remote.listWSLDistros() : window.mode.listWSLDistros();
+    },
+    listDockerContainers: () => {
+      const remote = resolveRemoteService();
+      return remote ? remote.listDockerContainers() : window.mode.listDockerContainers();
+    },
+    listSSHConfigAliases: () => {
+      const remote = resolveRemoteService();
+      return remote ? remote.listSSHConfigAliases() : window.mode.listSSHConfigAliases();
+    },
     // LAN 管理面（LR-1）：Tauri 产品壳委托 Host 的 local-only `lan-access` 频道；
     // Electron 仍走既有 main IPC。两条路径互斥，不做双写。
     getLanAccessState: () => {
@@ -350,8 +411,7 @@ export function createDesktopPlatform(options: {
         })(),
       ),
     setTitleBarTheme: (theme) => window.mode.setTitleBarTheme(theme),
-    getDeviceId: () =>
-      (window as Window & { __MODE_DEVICE_ID__?: string }).__MODE_DEVICE_ID__ ?? "",
+    getDeviceId: () => resolveRendererDeviceId(),
     // 共享平台协议仍要求这两个方法；审计版不采集、不转发，避免业务 hook 调用失败。
   };
 }

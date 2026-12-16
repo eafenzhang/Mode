@@ -447,6 +447,12 @@ function initializeBusinessRoot(port: MessagePort): void {
           services={uiServices}
           platform={desktopPlatform}
           isDesktop
+          // Tauri 壳没有内嵌浏览器桥（`crates/sidecar-host` 里 `browserView` 命中 0 次），
+          // 而 UI 的默认值 `isDesktop` 会打开浏览器侧栏 —— 用户看到永久空面板，
+          // 导入 Chrome 数据也只会返回 `chrome_import_not_supported`。
+          // 显式关掉能力位，让 UI 隐藏入口，而不是交出一个不可用的面板。
+          // Electron 线由 preload 提供完整 browserView，不经过这里。
+          supportsEmbeddedBrowser={false}
           assistantCodeCommentCardsEnabled
           isMacDesktop={isMacDesktop}
           isWindowsDesktop={isWindowsDesktop}

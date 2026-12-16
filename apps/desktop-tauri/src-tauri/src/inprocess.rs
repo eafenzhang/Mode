@@ -24,7 +24,6 @@ use host_channels::{
     CLIENT_CONFIG_CHANNEL, CLIENT_SCENES_CHANNEL, COMMANDS_CHANNEL, CONVERSATION_MIRROR_CHANNEL,
     CREDENTIAL_CHANNEL, FILE_CHANNEL, FILE_WATCHER_CHANNEL, GIT_CHANNEL,
     MODEL_SELECTION_CHANNEL,
-    MODE_SESSION_CHANNEL,
     ONBOARDING_RECORD_CHANNEL,
     ORCAROUTER_CHANNEL,
     PROVIDER_SETTINGS_CHANNEL,
@@ -86,7 +85,12 @@ fn is_owned_channel(name: &str) -> bool {
             | SETTING_CHANNEL
             | CREDENTIAL_CHANNEL
             | MODEL_SELECTION_CHANNEL
-            | MODE_SESSION_CHANNEL
+            // `MODE_SESSION_CHANNEL` 刻意不在此列：壳内只实现了 `readSession`
+            // 一个命令，而 TS 的 `IModeSessionService` 有 ~20 个（createSession /
+            // resumeSession / setModel / closeSession …）。接管后其余命令一律回
+            // 「unknown or not-yet-migrated command」，会话镜像导入
+            //（`conversationMirrorSync` → `createSession`）等路径直接报错。
+            // Rust 侧补齐整个命令面之前，该频道留给 Node（与 remote 同一处置原则）。
             | ONBOARDING_RECORD_CHANNEL
             | ORCAROUTER_CHANNEL
             | PROVIDER_SETTINGS_CHANNEL
@@ -106,10 +110,11 @@ fn is_owned_channel(name: &str) -> bool {
             | USAGE_STATS_CHANNEL
             | MODE_TASK_CHANNEL
             | WINDOW_CONTROLLER_CHANNEL
-            // LT-16.4a 翻转（2026-12-11）：壳内从 `main` 注入 `LanHostSupervisor`
-            // （`lan_host` 参数），Node 侧 `lanAccessService` 改为 `restoreOnStart: false`，
-            // 只保留频道投影不再自己监听——两半必须同时生效，否则 45880 会被双绑定。
-            | LAN_ACCESS_CHANNEL
+            // `LAN_ACCESS_CHANNEL` 刻意不在此列：LAN 的**功能面**（手机 Web `/ws`、
+            // v3 直连 `/ws/v1/direct`、远程桌面信令/媒体）只有 Node 的 lanAccessService
+            // 实现；壳内 LanHostSupervisor 目前只迁移了管理面（`/api/*` + `/ws/host`）。
+            // 接管管理面会让 Node 让出整个监听 → 手机远控/v3 直连/桌面媒体全部不可用。
+            // 监听与频道所有权必须同源：Node 监听时 Node 应答（见 main.rs 的翻转判据）。
             | MCP_SYNC_CHANNEL
             | AGENT_HEALTH_CHANNEL
             | MODE_AGENT_CHANNEL
@@ -137,7 +142,7 @@ fn default_owned_channels() -> Vec<String> {
         SETTING_CHANNEL,
         CREDENTIAL_CHANNEL,
         MODEL_SELECTION_CHANNEL,
-        MODE_SESSION_CHANNEL,
+        // 同 `is_owned_channel`：壳内只覆盖 readSession，其余命令未迁移 → 留给 Node。
         ONBOARDING_RECORD_CHANNEL,
         ORCAROUTER_CHANNEL,
         PROVIDER_SETTINGS_CHANNEL,
@@ -157,8 +162,8 @@ fn default_owned_channels() -> Vec<String> {
         USAGE_STATS_CHANNEL,
         MODE_TASK_CHANNEL,
         WINDOW_CONTROLLER_CHANNEL,
-        // 同 `is_owned_channel`：LT-16.4a 翻转后由壳内 supervisor 应答。
-        LAN_ACCESS_CHANNEL,
+        // 同 `is_owned_channel`：`lan-access` 留在 Node —— 它的功能面（手机 Web、
+        // v3 直连、远程桌面信令/媒体）只在 Node 的 lanAccessService 里。
         MCP_SYNC_CHANNEL,
         AGENT_HEALTH_CHANNEL,
         HOOKS_CHANNEL,
@@ -293,6 +298,38 @@ impl InprocessState {
                     "inprocess channel ignored (not ported yet): {name}"
                 ));
             }
+        }
+        // 只把「真的能构造」的频道交给 router。`owned` 是「打算接管」的名单，
+        // 而构造依赖可能缺失（随包 provider 配置、LAN supervisor）。二者不一致时
+        // 帧会被壳内吞下，1 秒后统一报 `Unknown channel` —— 既不转发也不快速失败。
+        // 剔除后这些频道自然走 Forward 分支回到 Node（那边有完整实现）。
+        let owned_before_filter = owned.len();
+        owned.retain(|name| {
+            let constructible = host_channels::assembly::channel_is_constructible(
+                name,
+                &host_channels::ChannelAssemblyOptions {
+                    data_root: data_root.clone(),
+                    agent_control: Some(StdArc::clone(&agent_control)),
+                    on_shell_log: None,
+                    task_events: StdArc::new(host_channels::mode_task::TaskEventBus::new()),
+                    lan_host: lan_host.clone(),
+                    mode_builtin_provider_config_path: mode_builtin_provider_config_path.clone(),
+                    remote_scope_out: None,
+                },
+            );
+            if !constructible {
+                crate::host::shell_log(&format!(
+                    "inprocess channel left to Node (dependencies missing): {name}"
+                ));
+            }
+            constructible
+        });
+        if owned.len() != owned_before_filter {
+            crate::host::shell_log(&format!(
+                "inprocess channels after constructibility filter: {}/{}",
+                owned.len(),
+                owned_before_filter
+            ));
         }
         let enabled = !owned.is_empty();
         let router = FrameRouter::new(owned.iter().cloned());
@@ -593,6 +630,53 @@ mod tests {
             shell, shared,
             "inprocess 默认集与 assembly::service_channel_names 不一致"
         );
+    }
+
+    #[test]
+    fn is_owned_channel_agrees_with_the_default_set() {
+        // 三个事实必须一致：
+        // 1. `default_owned_channels()` —— 未设置开关时接管哪些；
+        // 2. `is_owned_channel()`    —— 显式 env 名单里允许哪些；
+        // 3. `service_channel_names()` — server-mode 批量注册哪些。
+        //
+        // 只钉住 1↔3（上面的测试）不够：若新频道只加进 1/3 而忘了 2，显式
+        // `MODE_HOST_INPROCESS_CHANNELS=default,<新频道>` 会走
+        // 「ignored (not ported yet)」分支静默回落 Node —— 日志里只有一行，
+        // 现有测试不会红。这里用集合相等把 1↔2 也钉住。
+        let default_set = default_owned_channels();
+        for name in &default_set {
+            assert!(
+                is_owned_channel(name),
+                "默认集含 {name}，但 is_owned_channel 不认它：显式名单会静默忽略"
+            );
+        }
+        // 反向：`is_owned_channel` 允许的频道不必都在默认集里（那是白名单语义），
+        // 但只要它在默认集之外又被允许，就必须能通过 service_channel_names 构造，
+        // 否则会出现「放行但构造不出来」的半接管。
+        // 这里只声明方向性约束：默认集 ⊆ is_owned_channel 已经足够防住漏登记。
+    }
+
+    #[test]
+    fn removed_channels_are_neither_owned_nor_registered() {
+        // 回退过的频道必须从两份名单同时移除，否则会「接管但不实现」。
+        // - `remote`：壳内只注册 lan，v3/ssh/wsl/docker 未迁（5f62dfa 回退）；
+        // - `lan-access`：壳内只迁了管理面，手机 Web/v3 直连/远程桌面媒体未迁；
+        // - `mode-session`：壳内只覆盖 readSession（1/20 命令）。
+        let shared: Vec<&str> = host_channels::service_channel_names();
+        for name in ["remote", "lan-access", "mode-session"] {
+            assert!(
+                !is_owned_channel(name),
+                "{name} 已回退到 Node，is_owned_channel 不应再认它"
+            );
+            assert!(
+                !shared.contains(&name),
+                "{name} 已回退到 Node，service_channel_names 不应再注册它"
+            );
+            assert!(
+                !default_owned_channels().iter().any(|owned| owned == name),
+                "{name} 已回退到 Node，默认集不应再含它"
+            );
+        }
     }
 
     #[test]

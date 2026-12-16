@@ -795,6 +795,35 @@ export async function createRemoteWorkspaceHostService(
 
     onDynamicConnectionEvent: (_sessionId?: string) => events.event,
 
+    // ---- 目标发现（连接前的候选列表） ------------------------------------------------
+    //
+    // 实现直接复用 `@mode/server/remote` 的探测函数（`sshConfigAlias` / `wsl-detect`
+    // / `docker-detect`），与 `connectRemoteBackend` 用同一套判定，避免「列表说可用、
+    // 连上去却失败」。
+    //
+    // 错误语义：探测本机工具失败（未安装、命令超时、非 Windows）一律**返回空值**，
+    // 因为「没装 Docker」「不在 Windows」是正常状态；只有 Host 通道本身不可用才 reject
+    // （那由频道层负责）。UI 侧据此显示「没有可用项」而不是红色错误。
+    async listSSHConfigAliases() {
+      const { listSSHConfigAliasesFromLocalConfig } = await import("@mode/services/node");
+      return await listSSHConfigAliasesFromLocalConfig().catch(() => []);
+    },
+
+    async listWSLDistros() {
+      const { listWSLDistros: detect } = await import("@mode/server/remote");
+      return await detect().catch(() => []);
+    },
+
+    async isDockerAvailable() {
+      const { isDockerAvailable: detect } = await import("@mode/server/remote");
+      return await detect().catch(() => false);
+    },
+
+    async listDockerContainers() {
+      const { listDockerContainers: detect } = await import("@mode/server/remote");
+      return await detect().catch(() => []);
+    },
+
     // ---- Bot 远端桥（进程内直连；不暴露成 renderer RPC command） ---------------------
     async queryBotConnectionStatus(target: BotRemoteWorkspaceHostTarget): Promise<boolean> {
       return findBotSession(target) !== null;

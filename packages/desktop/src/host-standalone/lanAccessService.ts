@@ -40,6 +40,16 @@ import { collectLanAccessWorkspaces } from "../host/lanWorkspaceList.js";
 import { hideInternalServiceMembers } from "./internalServiceMembers.js";
 
 /**
+ * 壳内是否已持有 LAN 监听（`MODE_LAN_HOST_INPROCESS=1`）。
+ *
+ * Node 与壳内**不能各有监听**：两条会各自持有频道面、配对状态与 45880/随机端口，
+ * 表现为「开关显示已开、对端却连不上」。所有「可能要起监听」的入口都必须先问这里。
+ */
+function lanListenerOwnedByShell(): boolean {
+  return process.env.MODE_LAN_HOST_INPROCESS === "1";
+}
+
+/**
  * `lan-access` 频道的 Host 实现（LR-1，无 Electron）。
  *
  * 状态所有者全部沿用既有实现：`LanAccessServerHandle` 持有监听/配对码/client 记录，
@@ -330,6 +340,14 @@ export async function createLanAccessHostService(
         if (handle) {
           return handle;
         }
+        if (lanListenerOwnedByShell()) {
+          // 壳内持监听时这里**不能再起一份**：两条监听各自持有频道面与配对状态，
+          // v3 隧道会走 Node 那份、LAN/桌面 renderer 走壳内那份，表现为
+          // 「开关显示已开但对端连不上」。返回 null 让调用方按「本机 API 不可用」
+          // 处理（v3 隧道会回落到 relay/直连路径），而不是静默起第二个监听。
+          log("lan_access_ensure_local_api_skipped reason=lan_host_inprocess");
+          throw new Error("LAN 监听由壳内持有，Node 不再另起本机 API 监听");
+        }
         return await ensureStarted(true);
       }),
 
@@ -356,7 +374,7 @@ export async function createLanAccessHostService(
   //
   // 频道本身仍由本适配器装配：`discoverPeers` / `pairPeer` / `getPeerWorkspaces`
   // 的对端侧实现还在 Node（本次只翻转管理面），设置页 `getState` 也仍走这里。
-  if (process.env.MODE_LAN_HOST_INPROCESS === "1") {
+  if (lanListenerOwnedByShell()) {
     log("lan_access_skipped reason=lan_host_inprocess");
   } else if (options.restoreOnStart !== false) {
     const settingService = services.getOptional(ISettingService);

@@ -49,7 +49,7 @@ pub use control::{
 };
 pub use initialize::{AgentInitializeResult, MODE_PROTOCOL_NAME, MODE_PROTOCOL_VERSION};
 pub use mcp::ListMcpServersOptions;
-pub use mode_protocol_client::RequestHandler;
+pub use mode_protocol_client::{ReplyHandle, RequestHandler, RequestReply};
 pub use official_mcp_auth_headers::{
     official_mcp_auth_headers_handler, OfficialMcpAuthHeadersFuture,
     OfficialMcpAuthHeadersResolver,

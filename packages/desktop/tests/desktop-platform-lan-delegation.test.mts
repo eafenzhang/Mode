@@ -126,6 +126,23 @@ const fakeMode = {
     calls.push("mode.connectRemote");
     return { success: true, sessionId: "mode-session" };
   },
+  // Electron 线：目标发现走 main IPC（Tauri 线这里是拒绝桩，必须委托 Host）。
+  isDockerAvailable: async () => {
+    calls.push("mode.isDockerAvailable");
+    return false;
+  },
+  listWSLDistros: async () => {
+    calls.push("mode.listWSLDistros");
+    return [];
+  },
+  listDockerContainers: async () => {
+    calls.push("mode.listDockerContainers");
+    return [];
+  },
+  listSSHConfigAliases: async () => {
+    calls.push("mode.listSSHConfigAliases");
+    return [];
+  },
   cancelPendingRemoteConnection: async () => {
     calls.push("mode.cancelPendingRemoteConnection");
   },
@@ -300,6 +317,23 @@ const fakeRemoteService = {
     sourceAvailability: "online" as const,
   }),
   listSessions: async () => [],
+  // 目标发现：断言只关心「走 Host 还是窗口 IPC」，返回可辨识的固定值即可。
+  listSSHConfigAliases: async () => {
+    calls.push("host.remote.listSSHConfigAliases");
+    return [{ alias: "devbox", hostName: "10.0.0.9", user: "me", port: 22 }];
+  },
+  listWSLDistros: async () => {
+    calls.push("host.remote.listWSLDistros");
+    return [{ name: "Ubuntu", isDefault: true, running: true, version: 2 }];
+  },
+  isDockerAvailable: async () => {
+    calls.push("host.remote.isDockerAvailable");
+    return true;
+  },
+  listDockerContainers: async () => {
+    calls.push("host.remote.listDockerContainers");
+    return [{ id: "abc123", name: "mode-test", image: "alpine", state: "running" }];
+  },
   onDynamicConnectionEvent: () => (listener: (event: RemoteWorkspaceConnectionEvent) => void) => {
     remoteListeners.add(listener);
     return {
@@ -654,5 +688,55 @@ test("非 Tauri：远程工作区保持 window.mode 路径", async () => {
     "mode.cancelPendingRemoteConnection",
     "mode.bindRemoteWorkspaceSessionContext",
     "mode.disposeRemoteSession",
+  ]);
+});
+
+test("Tauri + Host：SSH/WSL/Docker 目标发现委托 Host，不碰拒绝桩", async () => {
+  calls.length = 0;
+  setTauriRuntime(true);
+  const platform = createDesktopPlatform({
+    isLocalDevelopmentRuntime: false,
+    getHostServices: () => fakeServices(fakeLanAccess, fakeRemoteDesktop, fakeRemoteService),
+  });
+
+  // 回归背景：`crates/sidecar-host/src/window_mode.ts` 把这四个方法列进
+  // `REJECTING_REQUIRED`（Tauri 壳未实现），若 renderer 直接调 `window.mode.*`，
+  // 「新建远程工作区」的 SSH/WSL/Docker 下拉永远是错误态。
+  const aliases = await platform.listSSHConfigAliases();
+  assert.equal(aliases[0]?.alias, "devbox", "必须拿到 Host 实现的结果");
+  assert.equal(await platform.isDockerAvailable(), true);
+  assert.equal((await platform.listWSLDistros())[0]?.name, "Ubuntu");
+  assert.equal((await platform.listDockerContainers())[0]?.name, "mode-test");
+
+  assert.deepEqual(calls, [
+    "host.remote.listSSHConfigAliases",
+    "host.remote.isDockerAvailable",
+    "host.remote.listWSLDistros",
+    "host.remote.listDockerContainers",
+  ]);
+  assert.equal(
+    calls.some((call) => call.startsWith("mode.")),
+    false,
+    "Tauri 线不得回落到窗口 IPC 的拒绝桩",
+  );
+});
+
+test("非 Tauri：SSH/WSL/Docker 目标发现保持 window.mode 路径", async () => {
+  calls.length = 0;
+  setTauriRuntime(false);
+  const platform = createDesktopPlatform({
+    isLocalDevelopmentRuntime: false,
+    getHostServices: () => fakeServices(fakeLanAccess, fakeRemoteDesktop, fakeRemoteService),
+  });
+
+  assert.deepEqual(await platform.listSSHConfigAliases(), []);
+  assert.equal(await platform.isDockerAvailable(), false);
+  assert.deepEqual(await platform.listWSLDistros(), []);
+  assert.deepEqual(await platform.listDockerContainers(), []);
+  assert.deepEqual(calls, [
+    "mode.listSSHConfigAliases",
+    "mode.isDockerAvailable",
+    "mode.listWSLDistros",
+    "mode.listDockerContainers",
   ]);
 });

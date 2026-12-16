@@ -70,23 +70,50 @@ fn main() {
         // `terminal://data|exit` 推给渲染层；Host 死亡/重生不再影响终端。
         app.manage(mode_tauri::terminal::create_manager(&handle));
 
-        // LT-16.4a 翻转：LAN 监听是进程级资源，supervisor 只构造一次并注入所有窗口；
-        // 多窗口各起一个会抢同一个端口。
+        // LAN 属于**功能面**（手机 Web 远控 `/ws`、v3 直连 `/ws/v1/direct`、
+        // 远程桌面信令/媒体 `/ws/remote-desktop*`），目前只有 Node 的
+        // `lanAccessService` 那份 app 全部实现；壳内 `LanHostSupervisor` 只迁移了
+        // 管理面（`/api/*` + `/ws/host`），静态 Web、公网中继、逐设备远程桌面 hooks
+        // 与 agent 控制面都还没迁（见 `crates/server/src/lan_host.rs` 文件头）。
         //
-        // **必须早于 `host::start`**：`resolve_config` 要据此决定是否告诉 Node
-        // 「不要自己起监听」。构造失败就让 Node 继续拥有监听（回退到翻转前语义），
-        // 这是唯一不会两头空的组合——壳内没实现 + Node 也不监听，等于功能消失。
+        // 所以壳内监听必须**显式开启**（`MODE_LAN_HOST_INPROCESS=1`）：
+        // 翻转后 Node 会让出监听（`lanAccessService` 的 `restoreOnStart` 跳过），
+        // 而壳内又缺上面那些路由 —— 两头都不监听等于手机远控整体不可用。
+        // 默认关闭 = Node 保持完整实现（翻转前语义），这是唯一不会功能缺失的组合。
         let data_root_early = mode_tauri::host::resolve_data_root(&handle);
         let product_version = handle.package_info().version.to_string();
-        let lan_host = mode_tauri::lan_host::LanHostSupervisorHandle::from_data_root(
-            &data_root_early,
-            &product_version,
+        // agent 控制面提前构造：LAN supervisor 需要它（LAN 对端要能调
+        // mode-agent/mode-task 等频道）。它只依赖 handle + data_root，无前置依赖。
+        let agent_control = mode_tauri::agent_runtime::build_control_client(
+            &mode_tauri::agent_runtime::AgentRuntimeConfig {
+                resources_dir: handle.path().resource_dir().ok(),
+                data_root: data_root_early.clone(),
+                app_version: product_version.clone(),
+            },
         );
+        let lan_host_inprocess_requested = std::env::var("MODE_LAN_HOST_INPROCESS")
+            .map(|value| value.trim() == "1")
+            .unwrap_or(false);
+        let lan_host = if lan_host_inprocess_requested {
+            mode_tauri::lan_host::LanHostSupervisorHandle::from_data_root_with_agent(
+                &data_root_early,
+                &product_version,
+                Some(std::sync::Arc::clone(&agent_control)),
+            )
+        } else {
+            None
+        };
         mode_tauri::host::set_lan_host_inprocess(lan_host.is_some());
         if lan_host.is_none() {
-            eprintln!(
-                "[mode-tauri] lan_host supervisor unavailable; Node keeps LAN listener (pre-flip behavior)"
-            );
+            if lan_host_inprocess_requested {
+                eprintln!(
+                    "[mode-tauri] lan_host requested but supervisor unavailable; Node keeps LAN listener (pre-flip behavior)"
+                );
+            } else {
+                eprintln!(
+                    "[mode-tauri] lan_host owned by Node (full LAN surface: web/v3-direct/remote-desktop); set MODE_LAN_HOST_INPROCESS=1 to try the shell supervisor"
+                );
+            }
         }
 
         let supervisor = mode_tauri::host::start(&handle);
@@ -99,13 +126,7 @@ fn main() {
         // 帧仍逐字节转发给 Node Host。数据根与 Host 同口径（含 setting.json 的自定义指针）。
         // S0（host-ownership-switch §5）：Agent 运行时装配 + agent-health 只读频道。
         // owner 仍是 Node Host；这里只提供健康面（不 spawn、不影响行为）。
-        let agent_control = mode_tauri::agent_runtime::build_control_client(
-            &mode_tauri::agent_runtime::AgentRuntimeConfig {
-                resources_dir: handle.path().resource_dir().ok(),
-                data_root: mode_tauri::host::resolve_data_root(&handle),
-                app_version: handle.package_info().version.to_string(),
-            },
-        );
+        // agent_control 已在上方（LAN supervisor 之前）构造。
         eprintln!("[mode-tauri] agent owner=node (S0: agent-health read-only)");
         // keep-awake（keepAwakeWhileRunning）：设置打开且存在执行中闲时任务时
         // 阻止系统空闲休眠（Windows SetThreadExecutionState；其余平台 no-op）。

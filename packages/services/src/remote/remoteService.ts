@@ -1,9 +1,12 @@
 import type { Event } from "@mode/rpc";
 import type {
   BotRemoteWorkspaceReconnectedEvent,
+  DockerContainerInfo,
   RemoteConnectionRuntimeLog,
   RemoteTarget,
+  SSHConfigAliasOption,
   WindowHostRemoteWorkspaceDescriptor,
+  WSLDistro,
 } from "@mode/shared";
 import { ServiceChannels } from "@mode/shared";
 
@@ -104,6 +107,25 @@ export interface IRemoteService {
    * 只发给当前订阅者，不缓冲、不重放。
    */
   onDynamicConnectionEvent(sessionId?: string): Event<RemoteWorkspaceConnectionEvent>;
+
+  /**
+   * 目标发现：连接**前**要列出的候选（SSH 别名、WSL 发行版、Docker 容器）。
+   *
+   * 为什么放在 `remote` 频道：四者都是「远端工作区目标」的来源，与 `connect` 同属
+   * 一条流程；Host 侧的实现在 `@mode/server/remote`（`sshConfigAlias` / `wsl-detect`
+   * / `docker-detect`）。
+   *
+   * 为什么必须经 Host：Tauri 产品壳没有对应 IPC，`window.mode.listWSLDistros` 等
+   * 是显式拒绝桩（`crates/sidecar-host/src/window_mode.ts` 的 `REJECTING_REQUIRED`），
+   * 直接调用会让「新建远程工作区」的下拉永远是错误态。
+   *
+   * 失败语义：探测本机工具（`ssh`/`wsl`/`docker`）失败时**返回空数组**而不是抛错——
+   * 「没装 Docker」是正常状态，不是异常；只有 Host 通道本身不可用才 reject。
+   */
+  listSSHConfigAliases(): Promise<SSHConfigAliasOption[]>;
+  listWSLDistros(): Promise<WSLDistro[]>;
+  isDockerAvailable(): Promise<boolean>;
+  listDockerContainers(): Promise<DockerContainerInfo[]>;
 }
 
 export const IRemoteService = createServiceDescriptor<IRemoteService>(ServiceChannels.Remote);

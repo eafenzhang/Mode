@@ -15,10 +15,10 @@
 | 16.2b 命令队列/交互 | ✅ 已收口 | `574877ab1`、`42d16bef5`（209 测试全过，当期） |
 | 16.2c snapshot/事件/写面 | 🟡 大部分已落 | `02d76edce` → `62c15bdd5`（修正虚报）→ 后续 10 提交；剩 rename 的 v4 同步与 3 个旧 facade 命令 |
 | 16.3 window-controller | 🟡 主链已落 | `fa39214f6`…`df94025dd`；剩 remote source 聚合与 registerSource 对外接线 |
-| 16.4a lan-access | 🟢 **管理面已翻转**（2026-12-11） | `be28556`：壳内 `lan_host.rs` 构造进程级 `LanHostSupervisor` 并注入 `lan_host`；Node 经 `MODE_LAN_HOST_INPROCESS=1` 让出监听（频道仍装配，对端侧方法留在 Node） |
+| 16.4a lan-access | ❌ **监听回退到 Node**（2026-12-16） | 翻转后发现壳内监听缺**功能面**：`crates/server/src/lan_host.rs` 只提供 `/api/*` + `/ws/host`，而手机 Web 远控 `/ws`、v3 直连 `/ws/v1/direct`、远程桌面信令/媒体 `/ws/remote-desktop*` 都只在 Node 的 `lanAccessService` 里。翻转后 Node 让出监听 → 手机远控整体不可用。现改为 `MODE_LAN_HOST_INPROCESS=1` 显式开启（默认关 = Node 完整实现），频道回 Node，`ensureLocalApi` 也不再绕过开关另起监听。**补齐上述路由前不得默认翻转。** |
 | 16.4b remote-desktop | 🟡 设置面 + 会话状态机 + 显示器/编码能力已落，**未翻面** | 会话面只剩媒体/信令链路与控制器侧三步协议（见 `docs/specs/remote-desktop-session.md`） |
 | 16.4c remote-v3 | ⬜ 未开始 | 仅调查拆分（`a249f1229`） |
-| 16.4d remote workspaces | ✅ **已翻面**（LAN 可用，其余降级为可读错误） | `c6ac57065`：频道进 `service_channel_names()` + inprocess 默认集；LanTransportPort + 分派器 + 远端频道代理已装配。SSH/WSL/Docker/v3 端口未做，这些目标返回准确错误 |
+| 16.4d remote workspaces | ❌ **已回退到 Node**（`5f62dfa`） | 翻转后发现是**能力倒退**：壳内 `RemoteTransportRouter` 只注册了 `lan`，而 Node 侧 `remoteWorkspaceService` 支持 lan + v3 + ssh/wsl/docker。接管会让 v3 报「需要 Noise 端到端传输（未落地）」、SSH/WSL/Docker 报「传输未落地」。频道已从两份名单移除。**v3 的 Noise 传输在 Rust 落地前不得再翻面。** |
 | 16.5 频道收口 | 🟡 5 个频道已迁 + **provider-settings 阶段 0–4 全落** | 见下「剩余 live 频道」 |
 | G2 automation 宿主 | 🟡 开关化装配已落（默认关） | `b342f2a7f`；G2.6 off-peak 已按政策回退（`03649fef7`） |
 | 16.6 物理删除 | ⬜ 未开窗 | `node scripts/w6-readiness.mjs` = NOT READY（6/6/119/95） |

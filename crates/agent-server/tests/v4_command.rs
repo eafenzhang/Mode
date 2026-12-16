@@ -373,19 +373,47 @@ fn workflow_run_events_query_starts_at_sequence_zero() {
 fn unsupported_command_type_fails_per_command() {
     let root = TempRoot::new("dispatch-unsupported");
     let server = open_server(&root);
+    // 用**仍然**未实现的命令做样例。`resolveInteraction` 已实现（回 noop），
+    // 之前拿它当例子会让这条断言把新实现误判成回归。
+    // 选 `resumeWorkflowRun`：它不在分派表里，且不要求 baseRevision
+    // （否则会先在 CAS 校验处报别的原因，测不到「未支持」这条分支）。
     let ack = server
         .dispatch(
             "v4/command",
             envelope(
                 "cmd-c4-unsupported",
                 "sess_v4",
-                "resolveInteraction",
-                json!({ "interactionId": "interaction-x", "answer": {} }),
+                "resumeWorkflowRun",
+                json!({ "runId": "run-x" }),
             ),
         )
         .expect("ack");
     assert_eq!(ack["status"], json!("failed"));
     assert_eq!(ack["reasonCode"], json!("fault.command.unsupported"));
+}
+
+/// `resolveInteraction` 属于「宿主已兑现、运行时只需 ack」的一类命令。
+///
+/// 兑现发生在宿主侧（它持有反向请求的 ReplyHandle 并已应答），运行时没有可做的
+/// 状态变更，因此正确 ACK 是 `noop` 而不是 `failed` —— 把「没有等待中的交互」
+/// 变成用户可见的失败会让审批回执看起来一直是坏的。
+#[test]
+fn resolve_interaction_acks_with_noop() {
+    let root = TempRoot::new("dispatch-resolve-interaction");
+    let server = open_server(&root);
+    let ack = server
+        .dispatch(
+            "v4/command",
+            envelope(
+                "cmd-c4-resolve",
+                "sess_v4",
+                "resolveInteraction",
+                json!({ "interactionId": "interaction-x", "answer": {} }),
+            ),
+        )
+        .expect("ack");
+    assert_eq!(ack["status"], json!("noop"));
+    assert_eq!(ack["reasonCode"], json!("proto.alreadyResolved"));
 }
 
 // `get` 的 scope 语义回归：project 缺失时按 global 找。

@@ -89,6 +89,20 @@ fn accepted_ack(command_id: &str, revision: u64, result: Option<Value>) -> Comma
     }
 }
 
+/// 幂等 noop 应答：命令没有改变任何状态（晚到/已收口/由宿主兑现）。
+fn noop_ack(command_id: &str, revision_at_decision: u64) -> CommandAck {
+    CommandAck {
+        memory_enabled: Some(false),
+        ttft_excluded: None,
+        command_id: command_id.to_string(),
+        status: CommandAckStatus::Noop,
+        reason_code: Some("proto.alreadyResolved".to_string()),
+        message: None,
+        revision_at_decision: revision_at_decision.into(),
+        result: None,
+    }
+}
+
 /// `v4/command`：信封严格解析 → 按命令类型分派 → ACK（含失败）。
 pub(crate) fn handle_command(server: &AgentServer, params: Value) -> Result<Value, ServerError> {
     let envelope: ConversationCommandEnvelope = parse_params(V4_COMMAND_METHOD, params)?;
@@ -149,6 +163,12 @@ pub(crate) fn handle_command(server: &AgentServer, params: Value) -> Result<Valu
                 Err(ack) => Ok(ack),
             }
         }
+        // 审批回执：真正的兑现发生在宿主侧（它持有 `interaction/requestPermission`
+        // 的 ReplyHandle 并已在下发本命令前完成应答）。运行时这里只需回 `noop`：
+        // 与 TS 侧「先到先得、晚到 noop」的语义一致，也保证 ACK 形状仍由运行时产出。
+        // 若宿主未兑现（晚到/重复/不属于任何 pending），noop 同样正确 —— 不该把
+        // 「没有等待中的交互」变成用户可见的失败。
+        CommandType::ResolveInteraction => Ok(noop_ack(&envelope.command_id, revision)),
         _ => Ok(failed_ack(
             &envelope.command_id,
             revision,

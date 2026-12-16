@@ -47,6 +47,7 @@ pub mod task_command_queue;
 pub mod usage_stats;
 pub mod window_controller;
 pub mod mode_agent;
+pub mod mode_agent_interactions;
 pub mod plugin_management;
 pub mod plugin_sync;
 pub mod provider_settings;
@@ -87,7 +88,9 @@ pub use assembly::{
 };
 pub use memory_channel::{MemoryChannel, LIST_MEMORIES, READ_MEMORY_FILE};
 pub use mode_task::{ModeTaskChannel, MODE_TASK_CHANNEL};
-pub use mode_session::{ModeSessionChannel, MODE_SESSION_CHANNEL};
+// `mode_session::ModeSessionChannel` 不再导出：壳内实现只覆盖 `readSession`，
+// 频道已交由 Node 完整实现（两份 owned 名单均不含它）。模块本身保留，供将来补齐
+// 全部 ~20 个命令后再接线——但现在导出会让人误以为它可用。
 pub use model_selection::{ModelSelectionChannel, MODEL_SELECTION_CHANNEL};
 pub use plugin_management::{PluginManagementChannel, PLUGIN_MANAGEMENT_CHANNEL};
 pub use onboarding::{OnboardingRecordChannel, ONBOARDING_RECORD_CHANNEL};

@@ -123,6 +123,33 @@ impl ReplyHandle {
             self.shared.close_with(error);
         }
     }
+
+    /// 测试专用：一个不与任何连接绑定的句柄，`respond` 为空操作。
+    ///
+    /// 用途是让上层（如 `host-channels` 的待回执表）能在单元测试里验证
+    /// 「登记 / 去重 / 取走」的状态机，而无需拉起真实协议连接。
+    /// 生产代码不应调用。
+    #[doc(hidden)]
+    pub fn detached_for_test() -> Self {
+        let (out, _rx) = mpsc::unbounded_channel();
+        let (notifications, _) = broadcast::channel(1);
+        ReplyHandle {
+            shared: Arc::new(Shared {
+                out,
+                pending: Mutex::new(HashMap::new()),
+                next_id: AtomicI64::new(1),
+                closed: AtomicBool::new(true),
+                write_closed: AtomicBool::new(true),
+                notifications,
+                request_handler: Mutex::new(None),
+                tasks: Mutex::new(Vec::new()),
+                request_timeout: Duration::from_secs(1),
+                last_drained: Mutex::new(Instant::now()),
+            }),
+            id: RequestId::Int(1),
+            replied: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 /// 入站请求处理器；返回 `Deferred` 时必须通过 `ReplyHandle` 回复。

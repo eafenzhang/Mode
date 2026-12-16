@@ -38,7 +38,6 @@ use crate::remote_services::RemoteServicesScopeFactory;
 use crate::remote_transport::RemoteTransportRouter;
 use crate::media_preview::MediaPreviewChannel;
 use crate::memory_channel::MemoryChannel;
-use crate::mode_session::ModeSessionChannel;
 use crate::model_selection::{ModelSelectionChannel, ModelSelectionChannelOptions};
 use crate::mode_task::ModeTaskChannel;
 use crate::onboarding::OnboardingRecordChannel;
@@ -66,7 +65,7 @@ use crate::{
     LAN_ACCESS_CHANNEL, MCP_SYNC_CHANNEL, MEDIA_PREVIEW_CHANNEL, MEMORY_CHANNEL,
     MODE_AGENT_CHANNEL,
     MODEL_SELECTION_CHANNEL,
-    MODE_SESSION_CHANNEL, ORCAROUTER_CHANNEL, MODE_TASK_CHANNEL, ONBOARDING_RECORD_CHANNEL,
+    ORCAROUTER_CHANNEL, MODE_TASK_CHANNEL, ONBOARDING_RECORD_CHANNEL,
     PLUGIN_MANAGEMENT_CHANNEL, PLUGIN_SYNC_CHANNEL, PROVIDER_SETTINGS_CHANNEL, REMOTE_CHANNEL,
     SETTING_CHANNEL,
     SETTINGS_SYNC_CHANNEL, SKILLS_CHANNEL, SKILL_SYNC_CHANNEL, SUBAGENTS_CHANNEL, SYSTEM_CHANNEL,
@@ -458,20 +457,11 @@ pub fn build_channel(name: &str, options: &ChannelAssemblyOptions) -> Option<Arc
                 }
             }
         }
-        MODE_SESSION_CHANNEL => options.agent_control.as_ref().map(|control| {
-            // renderer 只剩 readSession 走本频道（其余已切 mode-agent）；补回 Node 的
-            // apiRetry 暂存与 Claude 导入历史修复（spec mode-session-channel.md）。
-            let on_shell_log = options.on_shell_log.clone();
-            Arc::new(
-                ModeSessionChannel::new(Arc::clone(control), data_root.clone()).with_log(Arc::new(
-                    move |message: &str| {
-                        if let Some(on_shell_log) = &on_shell_log {
-                            on_shell_log(message);
-                        }
-                    },
-                )),
-            ) as Arc<dyn ServerChannel>
-        }),
+        // `MODE_SESSION_CHANNEL` 故意**不构造**：壳内实现只覆盖 `readSession`，
+        // 而 TS 的 `IModeSessionService` 有约 20 个命令（`createSession` 被会话镜像
+        // 导入使用、`readSession` 被 SessionPane 使用）。频道已从两份 owned 名单移除
+        //（见 `service_channel_names` 与本文件注释），由 Node 完整实现应答。
+        // 保留此分支会让「按 build_channel 直接构造」的调用方拿到半成品。
         USAGE_STATS_CHANNEL => {
             // 余额查询凭据源：Personal 层仓库（1s 轮询 LKG）。路径显式 env 优先，
             // 回退 data_root/v2（与 agent_runtime 的 ProviderPaths fallback 同口径）。
@@ -577,6 +567,27 @@ pub fn register_service_channels(server: &mut ChannelServer, options: &ChannelAs
     }
 }
 
+/// 频道在当前装配参数下是否**保证**可构造（纯判定，不创建任何服务）。
+///
+/// 用途：调用方（壳内 `FrameRouter`）必须在构造前就知道哪些频道真的能接管。
+/// 「打算接管」与「真的可用」不一致时，帧会被壳内吞下、1 秒后统一报
+/// `Unknown channel` —— 既不转发也不快速失败，是最难定位的一类故障。
+///
+/// 判定口径必须与 `build_channel` 的 `?`/`None` 分支保持同步：
+/// 目前只有 `model-selection` 与 `provider-settings` 会因缺随包 provider 配置而
+/// 不可构造；其余频道在依赖为 `None` 时仍能构造（只是某些方法显式报错）。
+pub fn channel_is_constructible(name: &str, options: &ChannelAssemblyOptions) -> bool {
+    match name {
+        MODEL_SELECTION_CHANNEL | PROVIDER_SETTINGS_CHANNEL => {
+            options.mode_builtin_provider_config_path.is_some()
+        }
+        // `lan-access` 需要 supervisor 才有完整管理面；没有时频道仍能构造但每个
+        // 管理方法都报「not assembled」，因此按「不可接管」处理更安全。
+        LAN_ACCESS_CHANNEL => options.lan_host.is_some(),
+        _ => true,
+    }
+}
+
 /// 批量注册的频道名单（与 inprocess 白名单一致，减 `mode-agent`）。
 pub fn service_channel_names() -> Vec<&'static str> {
     vec![
@@ -589,10 +600,11 @@ pub fn service_channel_names() -> Vec<&'static str> {
         SETTING_CHANNEL,
         CREDENTIAL_CHANNEL,
         SYSTEM_CHANNEL,
-        // LT-16.4a 翻转（2026-12-11）：壳内注入 `LanHostSupervisor` 后重新纳入批量名单。
-        // 与 `is_owned_channel` 及 `default_set_matches_the_shared_service_channel_list`
-        // 保持一致；`lan_host: None` 时该频道仍会显式报错（fail-closed）。
-        LAN_ACCESS_CHANNEL,
+        // `LAN_ACCESS_CHANNEL` 不在批量名单里：LAN 的功能面（手机 Web `/ws`、
+        // v3 直连 `/ws/v1/direct`、远程桌面信令/媒体）只在 Node 的 `lanAccessService`
+        // 实现；壳内 `LanHostSupervisor` 只迁移了管理面。接管会让 Node 让出监听，
+        // 结果是手机远控/v3 直连/桌面媒体全部不可用（见 `crates/server/src/lan_host.rs` 文件头）。
+        // 监听与频道所有权必须同源：Node 监听 → Node 应答。
         FILE_CHANNEL,
         FILE_WATCHER_CHANNEL,
         COMMANDS_CHANNEL,
@@ -611,7 +623,10 @@ pub fn service_channel_names() -> Vec<&'static str> {
         AGENT_HEALTH_CHANNEL,
         HOOKS_CHANNEL,
         MODEL_SELECTION_CHANNEL,
-        MODE_SESSION_CHANNEL,
+        // `MODE_SESSION_CHANNEL` 不在批量名单里：壳内只覆盖 `readSession`，而 TS 的
+        // `IModeSessionService` 有 ~20 个命令（createSession/resumeSession/setModel…）。
+        // 接管后其余命令一律报「unknown or not-yet-migrated command」，会话镜像导入
+        // 等路径直接失败。Rust 命令面补齐前留给 Node。
         PROVIDER_SETTINGS_CHANNEL,
         // `REMOTE_CHANNEL` 不在批量名单里：壳内 `RemoteTransportRouter` 只注册了 `lan`，
         // 而 Node 侧 `remoteWorkspaceService` 支持 lan + v3 + ssh/wsl/docker。

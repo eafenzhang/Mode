@@ -19,6 +19,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use agent_process::AgentControlClient;
 use mode_server::lan_host::{LanHostSupervisor, LAN_ACCESS_DEFAULT_PORT};
 use mode_server::server_info::ServerInfoConfig;
 use mode_server::ws_host::{HostCapabilityStore, WsHostDeps};
@@ -39,6 +40,19 @@ impl LanHostSupervisorHandle {
     /// 返回 `None` 时不装配 supervisor——频道会退回「显式报错」，这是 fail-closed：
     /// 宁可让开关报错，也不要起一个状态不可用的半成品监听。
     pub fn from_data_root(data_root: &Path, product_version: &str) -> Option<Self> {
+        Self::from_data_root_with_agent(data_root, product_version, None)
+    }
+
+    /// 与 [`Self::from_data_root`] 相同，另接受 agent 控制面。
+    ///
+    /// 为什么必须能传：LAN 对端（桌面↔桌面挂接、手机远控）要调
+    /// `mode-agent` / `mode-task` / `mode-session` 等频道。这条依赖固定成 `None`
+    /// 时那些频道对 LAN 对端不可见，`/ws/host` 的请求会挂到超时后报 Unknown channel。
+    pub fn from_data_root_with_agent(
+        data_root: &Path,
+        product_version: &str,
+        agent_control: Option<Arc<AgentControlClient>>,
+    ) -> Option<Self> {
         let pairing = match mode_server::lan::lan_pairing_from_store(data_root, None) {
             Ok(pairing) => pairing,
             Err(error) => {
@@ -56,10 +70,10 @@ impl LanHostSupervisorHandle {
 
         let ws_host = WsHostDeps {
             host_capabilities: Arc::new(HostCapabilityStore::new()),
-            // agent 控制面：LAN 客户端要能调 mode-agent/mode-task，与 Node 同口径。
-            // 壳内目前没有把 AgentControlClient 传到这里，先留 None——
-            // 缺它时 LAN 客户端的 agent 频道会「留痕跳过」，管理面不受影响。
-            agent_control: None,
+            // agent 控制面：LAN 客户端（桌面↔桌面挂接、手机远控）要调
+            // mode-agent/mode-task 等频道，与 Node 同口径。`None` 时那些频道对
+            // LAN 对端不可见（请求挂到超时后报 Unknown channel），不是「仅留痕」。
+            agent_control,
             data_root: data_root.to_path_buf(),
             lan_pairing: Some(Arc::clone(&pairing)),
         };

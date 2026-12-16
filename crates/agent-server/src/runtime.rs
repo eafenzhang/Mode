@@ -5217,6 +5217,9 @@ struct AssistantStep {
     event_message_id: String,
     started_at: i64,
     text: String,
+    /// 本步的思考过程（`reasoning_delta` 累积）。落库为独立的 reasoning part，
+    /// 不与 `text` 合并：两者是不同的 part 类型，UI 分开渲染。
+    reasoning: String,
     tools: Vec<ToolCallRecord>,
 }
 
@@ -5460,12 +5463,18 @@ impl TurnRecorder {
             event_message_id: event_message_id.clone(),
             started_at: event.timestamp,
             text: String::new(),
+            reasoning: String::new(),
             tools: Vec::new(),
         });
         match payload.kind {
             ModelStreamingKind::TextDelta => {
                 if let Some(delta) = &payload.delta {
                     step.text.push_str(delta);
+                }
+            }
+            ModelStreamingKind::ReasoningDelta => {
+                if let Some(delta) = &payload.delta {
+                    step.reasoning.push_str(delta);
                 }
             }
             ModelStreamingKind::ToolCall => {
@@ -5856,6 +5865,20 @@ impl TurnRecorder {
             json!({ "type": "step-start" }),
             step.started_at.max(1),
         );
+        // 思考过程先落 reasoning part，再落正文：模型的产出顺序就是「先想后说」，
+        // 反过来会让 UI 把思考显示在答案下面。
+        if !step.reasoning.is_empty() {
+            let reasoning = step.reasoning.clone();
+            push_part(
+                &mut parts,
+                json!({
+                    "type": "reasoning",
+                    "text": reasoning,
+                    "time": { "start": step.started_at.max(1), "end": now },
+                }),
+                step.started_at.max(1),
+            );
+        }
         if !step.text.is_empty() {
             let text = step.text.clone();
             push_part(

@@ -419,7 +419,15 @@ export async function createHostServiceSurface(
         // 模式，地址必须取 getLocalApiBaseUrl()（getState().port 在关闭态是 null）。
         // 未启动时现起一份 loopback，避免 v3 隧道在启动竞态里拿到 local api unavailable。
         if (!lanAccess) return null;
-        const server = await lanAccess.ensureLocalApi();
+        // 壳内持监听时 Node 不再另起一份（双监听会让频道面与配对状态分叉）；
+        // 这里返回 null，让 v3 隧道回落 relay/直连，而不是把整条 v3 初始化打挂。
+        const server = await lanAccess.ensureLocalApi().catch((error: unknown) => {
+          options.log(
+            `local_api_unavailable error=${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        });
+        if (!server) return null;
         return {
           baseUrl: server.getLocalApiBaseUrl(),
           token: await server.ensureCloudPeerToken(),

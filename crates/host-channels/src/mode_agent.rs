@@ -198,10 +198,29 @@ pub struct ModeAgentChannel {
     runtime_preferences_pending: Arc<PendingSessionRuntimePreferences>,
     runtime_preferences_listeners: Arc<Mutex<Vec<rpc_host::EventCallback>>>,
     runtime_preferences_handler_installed: Arc<Mutex<bool>>,
+    /// Agent 反向审批请求（`interaction/requestPermission` /
+    /// `interaction/requestUserInput`）的待回执表。
+    ///
+    /// 唯一所有者：本频道。agent 侧发请求后阻塞等待；renderer 的
+    /// `resolveInteraction` 命令在这里取走回执。缺了它，协议层回 `-32601`
+    /// 而 agent 把错误应答一律当 deny —— 用户看不到弹窗、工具调用直接被拒。
+    pending_interactions: Arc<crate::mode_agent_interactions::PendingInteractions>,
 }
 
 impl ModeAgentChannel {
     pub fn new(control: Arc<AgentControlClient>, management_workspace: std::path::PathBuf) -> Self {
+        let pending_interactions = Arc::new(
+            crate::mode_agent_interactions::PendingInteractions::new(),
+        );
+        // 审批 handler 在**构造时**装上，不等任何订阅事件：
+        // agent 的 `interaction/requestPermission` 会在用户第一次点工具时到达，
+        // 那时若还没有 handler，协议层回 -32601 → agent 一律 deny（用户看不到弹窗）。
+        // 广播口暂无订阅者时 `emit` 返回 false，pending 仍保留等 renderer 挂上。
+        let pending_for_handler = Arc::clone(&pending_interactions);
+        control.push_request_handler(crate::mode_agent_interactions::interaction_request_handler(
+            pending_for_handler,
+            |_payload| false,
+        ));
         Self {
             control,
             management_workspace,
@@ -213,9 +232,35 @@ impl ModeAgentChannel {
             runtime_preferences_pending: PendingSessionRuntimePreferences::new(),
             runtime_preferences_listeners: Arc::new(Mutex::new(Vec::new())),
             runtime_preferences_handler_installed: Arc::new(Mutex::new(false)),
+            pending_interactions,
         }
     }
 
+}
+
+/// 兑现 `resolveInteraction` 对应的等待中反向请求（同步，无 await）。
+///
+/// 单独成自由函数的原因：命令处理是 `async` 大闭包，若在闭包里经由 `&self`
+/// 借用会被要求 `'static`；传 `Arc` 进去只借用局部变量，与闭包捕获一致。
+/// 这里只做内存操作，不触碰任何 IO。
+fn settle_pending_interaction(
+    pending: &crate::mode_agent_interactions::PendingInteractions,
+    envelope: &ConversationCommandEnvelope,
+) {
+    let Some(session_id) = envelope.session_id.0.as_deref() else {
+        // `sessionId` 是 required-nullable：缺失时无法与 pending 配对，
+        // 交给原转发（agent 按 noop 应答）。
+        return;
+    };
+    let Some(interaction_id) = crate::mode_agent_interactions::interaction_id_of(&envelope.payload)
+    else {
+        return;
+    };
+    if let Some(reply) = pending.take(session_id, &interaction_id) {
+        reply.respond(agent_process::RequestReply::Result(
+            crate::mode_agent_interactions::interaction_answer_result(&envelope.payload),
+        ));
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,6 +520,7 @@ impl ServerChannel for ModeAgentChannel {
         let routes_handle = Arc::clone(&self.routes);
         let route_owners_handle = Arc::clone(&self.route_owners);
         let runtime_preferences_pending = Arc::clone(&self.runtime_preferences_pending);
+        let pending_interactions = Arc::clone(&self.pending_interactions);
         Box::pin(async move {
             match command.as_str() {
                 "listSessions" => {
@@ -1944,6 +1990,14 @@ impl ServerChannel for ModeAgentChannel {
                     let target = params.workspace.target();
                     let mut envelope = params.envelope;
                     envelope.validate().map_err(ChannelError::error)?;
+                    // `resolveInteraction` 是审批的唯一业务确认点：先兑现等待中的反向
+                    // 请求（`interaction/requestPermission` 等），那个请求正阻塞等这条
+                    // 应答。兑现后**继续**转发给 agent：agent 侧按「先到先得」回 noop，
+                    // 这样 ACK 仍由运行时产出（形状/修订号唯一权威），宿主不必伪造。
+                    // 未命中（晚到/重复）同样是纯转发，与 Node 侧一致。
+                    if envelope.command_type == CommandType::ResolveInteraction {
+                        settle_pending_interaction(&pending_interactions, &envelope);
+                    }
                     if envelope.command_type == CommandType::CreateSession {
                         control
                             .ensure_provider_config(&target)
