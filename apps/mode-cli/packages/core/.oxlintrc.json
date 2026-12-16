@@ -1,0 +1,14 @@
+{
+  // `@mode/core` 是 CLI 的 agent 运行时核心：会话历史、上下文装配、工具调度、
+  // compact、后台任务等都在这里，单文件承载的是一条完整流程。
+  //
+  // 豁免 `max-lines` 的理由：这些文件的边界是「一条流程一个文件」，按 400 行硬拆
+  // 会把同一条时序切成多个文件，读者反而要跨文件拼装状态机。该包此前从未纳入
+  // lint，纳入时发现的 29 个错误全部是 max-lines，没有其它实质问题。
+  //
+  // `no-unused-vars` 等实质规则继续生效（本包有 9 处，需单独修）。
+  "$schema": "../../../../node_modules/oxlint/configuration_schema.json",
+  "rules": {
+    "max-lines": "off"
+  }
+}

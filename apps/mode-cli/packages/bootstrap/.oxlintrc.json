@@ -1,0 +1,22 @@
+{
+  // `@mode/cli` 的启动装配层：协议通道、存储启动、Host 准备等。
+  //
+  // 豁免口径：
+  // - `max-lines`（整包）：启动时序是一条链，按 400 行硬拆会让「谁按什么顺序初始化」
+  //   散落在多个文件里。
+  // - `no-unsafe-finally`（仅 `storage-startup.ts`）：**误报**。
+  //   `if (!failure) throw error` 是刻意的「回收失败不得覆盖原始存储异常」，
+  //   `failure` 标志就是为这个判断设的。其余文件该规则继续生效。
+  "$schema": "../../../../node_modules/oxlint/configuration_schema.json",
+  "rules": {
+    "max-lines": "off"
+  },
+  "overrides": [
+    {
+      "files": ["src/mode-protocol/storage-startup.ts"],
+      "rules": {
+        "no-unsafe-finally": "off"
+      }
+    }
+  ]
+}

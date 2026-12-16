@@ -1,0 +1,14 @@
+{
+  // `@mode/cli` 的入口编排（`run.ts`）与斜杠命令解析（`prompt-command.ts`）
+  // 各自是一条完整流程：参数装配 → 命令分派 → 退出码收敛。
+  //
+  // 豁免 `max-lines` 的理由：这两个文件只略超 400 行（539 / 529），硬拆会把同一条
+  // 启动时序切到多个文件；此前该包从未纳入 lint，纳入时也只发现这两个 max-lines，
+  // 没有其它实质问题。
+  //
+  // `no-unused-vars` 等实质规则继续生效。
+  "$schema": "../../../../node_modules/oxlint/configuration_schema.json",
+  "rules": {
+    "max-lines": "off"
+  }
+}

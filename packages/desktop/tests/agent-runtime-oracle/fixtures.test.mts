@@ -7,8 +7,21 @@ import { normalizeValue, RECORDED_NORMALIZE_CONTEXT, stableStringify } from "./n
 
 const RAW_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
+/**
+ * 不由 `FIXTURE_CASES` 驱动的**独立夹具**：它们各有专用录制脚本与 schema，
+ * 混进主表会让「夹具种类」变成一个隐含约定。
+ *
+ * - `session-stream`：M2 Task 5D 投影夹具（`record-session-stream.mts`），
+ *   形状是 `{case, direction, frame, note, cases[]}`，而不是主表的
+ *   `{prompt, seed, expect}`；它验证「投影只含哪几类事件」，与「同一 prompt
+ *   可否复现」是两回事。
+ */
+const STANDALONE_FIXTURE_CASES = new Set(["session-stream"]);
+
 test("夹具目录覆盖 Step 5 要求的三条用例", async () => {
-  const fixtures = await loadFixtures();
+  const fixtures = (await loadFixtures()).filter(
+    (fixture) => !STANDALONE_FIXTURE_CASES.has(fixture.case),
+  );
   const names = fixtures.map((fixture) => fixture.case).sort();
   const expectedNames = FIXTURE_CASES.map((fixtureCase) => fixtureCase.case).sort();
   assert.deepEqual(
@@ -29,7 +42,9 @@ test("夹具目录覆盖 Step 5 要求的三条用例", async () => {
 // 它把「白名单漏了一个键」这类问题从「下次回放随机变红」提前成「录完立刻可见」。
 // （不是万能的：`msg_<随机>_<uuid>` 的前缀部分没有 uuid 形状，那种漏网要靠回放用例抓——
 //  实测抓到过一次 `anchorId`，已加入 normalize.mts 的 id 键集合。）
-for (const fixture of await loadFixtures()) {
+for (const fixture of (await loadFixtures()).filter(
+  (candidate) => !STANDALONE_FIXTURE_CASES.has(candidate.case),
+)) {
   test(`录制守卫：${fixture.case} 的 expect 不含未规范化的 uuid`, () => {
     assert.doesNotMatch(
       stableStringify(fixture.expect),

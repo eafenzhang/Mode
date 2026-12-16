@@ -1,0 +1,22 @@
+{
+  // `@mode/cli` 的 storage 适配层：会话存储迁移与 SQLite 打开/回收。
+  //
+  // 豁免口径：
+  // - `max-lines`（整包）：迁移流程与存储实现都是「一条流程一个文件」，按 400 行
+  //   硬拆会把同一条事务时序切散。
+  // - `no-unsafe-finally`（仅 `migration-runner.ts`）：**误报**。
+  //   `if (!failed) throw error` 是刻意的「清理失败不得覆盖原始数据库异常」，
+  //   `failed` 标志就是为这个判断设的。其余文件该规则继续生效。
+  "$schema": "../../../../node_modules/oxlint/configuration_schema.json",
+  "rules": {
+    "max-lines": "off"
+  },
+  "overrides": [
+    {
+      "files": ["src/storage/session-store/migration-runner.ts"],
+      "rules": {
+        "no-unsafe-finally": "off"
+      }
+    }
+  ]
+}

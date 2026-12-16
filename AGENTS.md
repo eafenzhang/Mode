@@ -43,8 +43,12 @@
 - 推送 `main` 会自动发版：`.github/workflows/release.yml` 由 push 触发时取「最近一个正式版 tag 的 patch + 1」建 tag，先跑 `verify`（typecheck / lint / services 与 desktop 测试），全绿才继续构建全平台产物并发布 Release；提交信息里带 `[skip release]` 则整条流水线跳过。
 - 需要指定版本号或发预发布时用 workflow_dispatch 手工触发。Release 说明里的文件名必须与实际产物一致：桌面端 `Mode-<版本>-<平台>-<架构>.<扩展名>`，CLI 仍为 `mode-<版本>.tar.gz`。
 - 每个 PR 必须关联至少一个 Issue：在 PR 正文写 `Closes #<编号>`（合并后自动关闭），或在 PR 右侧 Development 手动关联。
-- 关联与否以 GitHub 原生语义为准（`closingIssuesReferences`），由 `.github/workflows/require-issue.yml` 的 `linked-issue` 检查执行；该检查已加入 `main-protection` ruleset 的必需状态检查，无豁免，机器人 / draft PR 同样适用。
-- 动手前先创建或认领对应 Issue，再开 PR；未关联 Issue 的 PR 无法合并。
+- 关联与否以 GitHub 原生语义为准（`closingIssuesReferences`），由 `.github/workflows/require-issue.yml` 的 `linked-issue` 检查执行。**该检查只有在仓库 ruleset 里被设为必需状态检查时才真正阻断合并**；仓库当前没有规则可自动声明这一点，需在 GitHub 仓库设置里配置（见下方「门禁现状」）。
+- 合并前门禁由 `.github/workflows/pr-gate.yml` 执行（typecheck / lint / 架构 / 单测 / Rust 契约测试）。本地对应 `pnpm verify:pre-push` 与已提交的 `.husky/pre-push`。
+- 门禁现状（2026-12-16 核查，勿凭假定）：
+  - `release.yml` 只在 `push: main` 与 `workflow_dispatch` 触发，且 **tag 在 verify 之前推送**（`release` job 先于 `verify`）；失败只让 Release 保持 draft，不回滚 tag。
+  - `[skip release]` 会跳过整条 release 流水线（含其 verify），只用于「完全不发版」的提交。
+  - `linked-issue` 与 `pr-gate` 是否为必需状态检查取决于仓库 ruleset 配置，不在版本库内。改动这条流程时先核对实际配置，不要把文档当成已生效。
 
 ## 实现与验证
 

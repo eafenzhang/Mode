@@ -1,0 +1,33 @@
+#!/usr/bin/env sh
+#
+# 推送前门禁（P1）：把「CI 只在 push main 后才跑」的问题前移到本地。
+#
+# 为什么需要：`release.yml` 只在 `push: main` 与 `workflow_dispatch` 触发，
+# 且 tag 在验证之前就推了 —— 合并前没有任何检查会拦住回归。
+# 这里跑与 `.github/workflows/pr-gate.yml` 同口径的轻量部分（typecheck/lint/架构）。
+#
+# 跳过方式（仅限确有理由时，例如紧急修复格式）：
+#   HUSKY=0 git push
+# 或 SKIP_PRE_PUSH=1 git push
+#
+# 注意：`pnpm verify:pre-push` 里还包含 sqlite/agent 覆盖/knip，全部执行在
+# 冷缓存下约几分钟；这里只跑三项最常见的回归源，完整套件交给 CI。
+
+set -e
+
+if [ "${SKIP_PRE_PUSH:-0}" = "1" ]; then
+  echo "husky: pre-push skipped (SKIP_PRE_PUSH=1)"
+  exit 0
+fi
+
+echo "husky: typecheck"
+pnpm typecheck
+
+echo "husky: lint"
+pnpm lint
+pnpm --dir apps/mode-cli lint
+
+echo "husky: architecture boundaries"
+pnpm architecture:check --changed
+
+echo "husky: pre-push checks passed"

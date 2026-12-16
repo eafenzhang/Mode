@@ -46,6 +46,15 @@ export type MockStreamAbort = {
 export type MockStepBody = {
   toolCalls?: MockToolCall[];
   text?: string;
+  /**
+   * 思考过程（Anthropic `thinking` 块），在正文/工具调用**之前**写出。
+   *
+   * 为什么需要单独字段：Anthropic 的思考是独立 content block
+   * （`content_block_start{type:"thinking"}` + `thinking_delta`），不是 text 的一种。
+   * 运行时必须把它转成 `reasoning` 增量而不是并入正文，否则「先思考再回答」的
+   * 模型会把两段内容粘在一起。没有这个注入点就无法验证那条链路。
+   */
+  thinking?: string;
   /** 文本按多个 `text_delta` 分片写出（默认整段一个 delta）。 */
   textChunks?: string[];
   failure?: MockHttpFailure | MockStreamAbort;
@@ -170,8 +179,36 @@ async function writeSseResponse(
     },
   });
   if (abortIfDue()) return;
+  // 思考块必须在正文/工具调用之前：Anthropic 的块顺序就是「先 thinking 再回答」，
+  // 运行时据此把 reasoning 与 text 分成两条独立的累积流。
+  if (step.thinking !== undefined && step.thinking.length > 0) {
+    sse(res, "content_block_start", {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "thinking", thinking: "" },
+    });
+    sse(res, "content_block_delta", {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "thinking_delta", thinking: step.thinking },
+    });
+    // `signature_delta` 是回放凭据，运行时**不应**把它当正文转发；
+    // 一并写出，用来验证它确实被丢弃而不是混进 reasoning。
+    sse(res, "content_block_delta", {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "signature_delta", signature: "sig_mock_should_be_dropped" },
+    });
+    deltasWritten += 2;
+    onContentBlockDeltaWrite?.(Date.now());
+    if (abortIfDue()) return;
+    sse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+  }
   if (step.toolCalls !== undefined) {
-    for (const [position, call] of step.toolCalls.entries()) {
+    // 与 text 分支同一规则：thinking 占 index 0 时，工具块从 1 开始。
+    const toolBaseIndex = step.thinking !== undefined && step.thinking.length > 0 ? 1 : 0;
+    for (const [offset, call] of step.toolCalls.entries()) {
+      const position = toolBaseIndex + offset;
       sse(res, "content_block_start", {
         type: "content_block_start",
         index: position,
@@ -201,16 +238,18 @@ async function writeSseResponse(
       usage: { output_tokens: 20 },
     });
   } else {
+    // thinking 块占用 index 0 时，正文从 1 开始（块索引必须唯一且递增）。
+    const textIndex = step.thinking !== undefined && step.thinking.length > 0 ? 1 : 0;
     sse(res, "content_block_start", {
       type: "content_block_start",
-      index: 0,
+      index: textIndex,
       content_block: { type: "text", text: "" },
     });
     const chunks = step.textChunks ?? [step.text ?? ""];
     for (const chunk of chunks) {
       sse(res, "content_block_delta", {
         type: "content_block_delta",
-        index: 0,
+        index: textIndex,
         delta: { type: "text_delta", text: chunk },
       });
       deltasWritten += 1;
@@ -220,7 +259,7 @@ async function writeSseResponse(
       }
       if (abortIfDue()) return;
     }
-    sse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+    sse(res, "content_block_stop", { type: "content_block_stop", index: textIndex });
     sse(res, "message_delta", {
       type: "message_delta",
       delta: { stop_reason: "end_turn", stop_sequence: null },

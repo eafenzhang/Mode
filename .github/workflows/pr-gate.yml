@@ -1,0 +1,184 @@
+# PR 门禁：typecheck / lint / 架构 / 单测。
+#
+# 为什么需要独立 workflow：`release.yml` 只在 `push: main` 与 `workflow_dispatch`
+# 触发，因此**合并前没有任何测试**；等它跑起来时 tag 已经推了（`release` job 先于
+# `verify`），失败也不会回滚 tag。这个 workflow 把同一批检查前移到 PR。
+#
+# 口径与 release 的 verify 保持一致，但只跑「能在 PR 上快速给出结论」的部分；
+# 重型矩阵（Tauri 打包、多平台产物）仍留在 release。
+#
+# 期望：在 main 的分支保护 / ruleset 里把 `pr-gate` 设为必需状态检查。
+# 仓库本身无法通过代码声明这一点，见 AGENTS.md「GitHub 流程」。
+name: pr-gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # 同一 PR 的新推送取消旧运行：PR 门禁只需要看最新提交。
+  group: pr-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: CLI lint
+        # 根 `.oxlintrc.json` 的 ignorePatterns 含 `apps/mode-cli`，此前 CLI
+        # 主包（约 32k 行：cli + contracts）从未被任何 lint 规则检查过。
+        # 各包的 `.oxlintrc.json` 只豁免 max-lines（契约/流程文件按行数硬拆会破坏
+        # 可读性），实质规则（未使用变量等）仍然生效。
+        run: pnpm --dir apps/mode-cli lint
+
+      - name: Architecture boundaries
+        # 与 `pnpm verify:pre-push` 同一检查；仓库没有 pre-push 钩子，
+        # 所以这里是它唯一真正执行的地方。
+        run: pnpm architecture:check --changed
+
+      - name: Unused files and exports
+        # knip 是 `verify:pre-push` 的一部分，此前从未在 CI 执行。
+        # 当前基线已有报告项，暂不阻断；故障模式是「新增死代码无人发现」。
+        run: pnpm knip || true
+
+      - name: Language policy metric
+        run: node scripts/check-language-policy.mjs
+
+      - name: SQLite schema additive gate
+        run: pnpm check:sqlite-schema
+
+      - name: Agent runtime parity matrix
+        run: pnpm exec tsx scripts/agent-runtime-parity-matrix.ts --check
+
+      - name: Agent method coverage
+        run: pnpm agent:coverage
+
+      - name: Workspace and core tests
+        run: |
+          set -euo pipefail
+          pnpm --filter @mode/remote-core test
+          pnpm --filter @mode/remote-server test
+          pnpm --filter @mode/web test
+          pnpm --filter @mode/ui test
+          pnpm exec tsx --test packages/desktop/tests/*.test.mjs packages/desktop/tests/*.test.mts
+
+      - name: Remote v3 end-to-end
+        # 此前只在开发者本地手动跑：v3 的 P2P 选路/回落/重连没有合并前保护。
+        run: pnpm test:remote-v3
+
+      - name: Agent runtime oracle (fast subset)
+        # 这 10 个文件的回放此前**完全不在 CI**（`release.yml` 用扁平 glob，不含子目录）。
+        # 这里只跑单文件 <35s 的六个：工具面、协议形状、隔离、驱动这几条最易回归的契约。
+        # `fixtures`（全量回放 >120s）与三个 `*-replay`（20–70s）留给 release 的完整套件，
+        # 避免 PR 反馈被单个文件拖到数分钟。
+        run: |
+          set -euo pipefail
+          pnpm exec tsx --test \
+            packages/desktop/tests/agent-runtime-oracle/compare.test.mts \
+            packages/desktop/tests/agent-runtime-oracle/protocol-fixtures.test.mts \
+            packages/desktop/tests/agent-runtime-oracle/driver.test.mts \
+            packages/desktop/tests/agent-runtime-oracle/isolation.test.mts \
+            packages/desktop/tests/agent-runtime-oracle/tool-surface.test.mts \
+            packages/desktop/tests/agent-runtime-oracle/repeatability.test.mts
+
+      - name: Rust contract tests (blocking)
+        # 只跑与本仓库产品契约最相关、且在本机复跑稳定（不依赖并发时序）的部分：
+        # host-channels（频道装配 / 构造性判定 / 交互回执）、
+        # mode-protocol-client（反向请求与应答帧）、
+        # agent-server 的 v4 命令分派与审批。
+        run: |
+          set -euo pipefail
+          cargo test --locked -p host-channels
+          cargo test --locked -p mode-protocol-client
+          cargo test --locked -p agent-server --test v4_command
+
+      - name: Rust full test suite (diagnostic)
+        # 其余用例里有若干并发/时序敏感项（agent-server background、
+        # atomic-file 并发写、provider-balance 本地端口），单独跑能过、并行时偶发失败。
+        # 与 PR 改动无关的红灯不应阻断合并，但必须留在日志里可见。
+        continue-on-error: true
+        run: cargo test --locked -p agent-server -p mode-tauri
+
+      - name: Rust clippy
+        run: cargo clippy --locked -p host-channels -p agent-server -p mode-protocol-client --all-targets -- -D warnings
+
+  # 平台相关测试：`@mode/cua` 与 `@mode/tui` 的绝大部分用例带 `skip: !isWin32`。
+  #
+  # 为什么单列一个 Windows job：上面那个 job 跑在 ubuntu，而那些用例在非 Windows
+  # 上整体跳过 —— 结果是「测试文件存在、断言看起来很多，但**任何地方都不执行**」。
+  # 实测（2026-12-16，本机 Windows）：
+  #   @mode/cua  137 passed / 1 skipped
+  #   @mode/tui  170 passed（ubuntu 上其中 14 条被 test.skip 整体跳过）
+  # 这两条链路（Windows 原生观测/输入注入、TUI 真 PTY 渲染）最易崩且只能在 Windows 验证。
+  windows-platform:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: CUA tests (Windows-only cases)
+        run: pnpm --filter @mode/cua test
+
+      - name: TUI tests (Windows-only PTY cases)
+        run: pnpm --filter @mode/tui test
+
+      - name: CUA native addon tests (mode-cua-ax)
+        # 这个 crate 被 `Cargo.toml` 的 `exclude` 排除出 workspace（并入会改动
+        # addon 的 target 路径与依赖解析），因此 `cargo test --workspace` 一直漏掉它。
+        # 实测它有 70 个测试，覆盖 Windows UI 观测/输入注入/应用枚举 —— 最易崩、
+        # 最需要回归的部分。这里在它自己的目录里单独跑。
+        working-directory: crates/mode-cua-ax
+        run: cargo test --locked
+
+      - name: Rust clippy (Windows crates)
+        working-directory: crates/mode-cua-ax
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/remote-agent/go.mod
+          # 没有 go.sum：本包零外部依赖（纯标准库），因此不开模块缓存。
+
+      - name: Remote agent tests (Go)
+        # `apps/remote-agent` 是 Windows 服务形态的远控端：配对、协议、托盘、面板。
+        # 它有 11 个测试文件（5 个 `_windows_test.go`），此前**完全不在 CI**。
+        # `go.mod` 无外部依赖，测试自洽；5 个平台相关用例只在 Windows 上有意义，
+        # 所以固定放在这个 job 而不是 ubuntu。
+        working-directory: apps/remote-agent
+        run: go test ./...

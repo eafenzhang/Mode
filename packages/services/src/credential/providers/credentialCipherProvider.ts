@@ -85,7 +85,10 @@ export function createCredentialCipherProvider(
       const parts = payload.split(".");
       const [ivRaw, authTagRaw, cipherRaw] = parts;
 
-      if (!ivRaw || !authTagRaw || !cipherRaw || parts.length !== 3) {
+      // 第三段允许为空：`credentialValueSchema` 是 `z.string()`（空值合法），
+      // 而 AES-GCM 对空明文产出的密文段就是空串。用 `=== undefined` 区分
+      // 「段缺失」（格式非法）与「密文为空」（合法），否则保存空值后读不回来。
+      if (!ivRaw || !authTagRaw || cipherRaw === undefined || parts.length !== 3) {
         throw createCredentialDecryptError("密文格式非法");
       }
 
