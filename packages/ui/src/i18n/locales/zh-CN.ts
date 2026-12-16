@@ -934,10 +934,6 @@ const zhCN: Record<string, string> = {
   "login.apiKey.skipError": "跳过 API key 设置失败：{error}",
   "login.apiKey.moreProvidersHint": "其他模型供应商可在「设置 - 模型」中配置",
   "login.skip": "暂时跳过",
-  "settings.onboarding": "引导",
-  "settings.onboardingDescription":
-    "重新选择职业、界面模式和使用偏好。数据迁移可在迁移设置中操作。",
-  "settings.onboardingOpen": "打开引导",
 
   // 应用头部
   "app.currentTheme": "当前: {theme}",

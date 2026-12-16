@@ -114,6 +114,7 @@ import {
   type ModeTaskMode,
 } from "@mode/shared";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
+import { emptyAppUsageSnapshot } from "#src/usage-stats/emptyAppUsageSnapshot.js";
 import { createOfficialMcpIssuanceAudit } from "#src/official-mcp/officialMcpIssuanceAudit.js";
 import type {
   AccountRequestAuthMaterial,
@@ -3748,7 +3749,17 @@ export function createModeAgentService(
       // usage 表位于全局 session 库；复用任意已连接的 workspace client 即可拿到全应用范围数据。
       const active = activeClientsByWorkspaceKey.values().next().value;
       if (!active) {
-        throw new Error("no_active_workspace");
+        // 没有活跃会话 ≠ 统计不可用。此前这里抛 `no_active_workspace`，UI 把它渲染成
+        // 「无法读取用量统计。请稍后重试，或检查网络和供应商配置」—— 刚安装、还没发过
+        // 消息的用户看到的是一个误导性的错误态。
+        //
+        // 用量是**全应用**范围的历史数据，与「当前有没有打开会话」无关；没有 client 时
+        // 无法查询，但正确语义是「查询结果为空」，由 UI 的 `settings.usage.emptyTitle`
+        // （还没有可展示的数据）承接。`timeZone` 可选，缺省用本机时区回填。
+        return emptyAppUsageSnapshot(
+          params.range,
+          params.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+        );
       }
       // usage/stats → v4/usage/stats（additive query，事实源在 CLI usage store，
       // 载荷同形；旧词消费清零，CLI 旧 case 留到旧词删除之时）。

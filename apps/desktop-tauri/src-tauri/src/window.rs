@@ -63,8 +63,32 @@ pub fn build_host_window<R: Runtime>(
         // 见模块文档：产品页（自绘标题栏）无边框；测试/开发页保留系统栏。
         .decorations(decorations)
         .initialization_script(injection);
+    // UI 自动化入口：设 `MODE_WEBVIEW_DEBUG_PORT=<端口>` 时给 WebView2 开 CDP。
+    //
+    // 为什么需要：headless / RDP 断开的环境里 `SetForegroundWindow` 拿不到前台锁，
+    // 合成点击送不进窗口，`CopyFromScreen` 还会报「句柄无效」——UI 验收只能靠 CDP
+    // 驱动 WebView（Playwright 等）。只设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+    // 不够：Tauri 2 会用自身的 browser args 覆盖该环境变量。
+    if let Some(args) = webview_debug_args() {
+        builder = builder.additional_browser_args(&args);
+    }
     if let Some(script) = extra_init_script {
         builder = builder.initialization_script(script);
     }
     builder.build()
+}
+
+/// `MODE_WEBVIEW_DEBUG_PORT` → WebView2 的 CDP 参数；未设置时返回 `None`（零影响）。
+///
+/// 端口只接受 1–65535：非法值按「未启用」处理，不把可疑字符串拼进命令行。
+/// `--remote-allow-origins` 是 Chromium 111+ 的硬要求，缺了它 WebSocket 握手会被拒。
+fn webview_debug_args() -> Option<String> {
+    let raw = std::env::var("MODE_WEBVIEW_DEBUG_PORT").ok()?;
+    let port: u16 = raw.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!(
+        "--remote-debugging-port={port} --remote-allow-origins=http://127.0.0.1:{port}"
+    ))
 }

@@ -233,6 +233,14 @@ lib 的单测模块。原因是一条 Windows 链接约束链：
 锚点用 `AutomationElement::FromHandle(hwnd)`（从桌面根往下走常常只看到外层 Pane）。
 脚本留在 `.plan/uia-doc.ps1`，人工验收可复用。
 
+**CDP 已可用（2026-12-16 补）**：产品代码新增开关 `MODE_WEBVIEW_DEBUG_PORT=<端口>`
+（`window.rs` 的 `webview_debug_args()`，经 `WebviewWindowBuilder::additional_browser_args`
+显式设给 wry），开启时 WebView2 暴露 `http://127.0.0.1:<端口>/json/{version,list}`。
+上面的「CDP 接不上」只对**只设环境变量**这条路成立；走产品开关后可以用 CDP
+`Runtime.evaluate` / `Page.captureScreenshot` / `Input.dispatchKeyEvent` 驱动界面，
+比 UIA 可靠且能读到 DOM。RDP 断开导致 `SetForegroundWindow`/`CopyFromScreen` 失效时，
+这是唯一还能操作的验收通道。未设置该变量时零影响（不拼接任何额外命令行参数）。
+
 跑出来的三个缺陷（**都已修**，每个都补了能真正抓住它的守卫）：
 
 | # | 症状 | 根因 | 为什么自动化没抓到 |
@@ -532,7 +540,7 @@ M1 §5 登记的是「`onOAuthCallback` / `onPaymentCallback` 之外的订阅型
 | `onShareImport` | **关闭**（真实现） | 接口声明就是深链驱动（`mode://share/import?code=…`），而宿主从这个 kind 落地起就投递它——只是没有订阅点（§2 的表） |
 | `onOpenWorkspacePath` | **关闭**（真实现） | 同上（「main 进程通过 deep link 直接打开本地工作区目录」），`workspace-open` 一直是投递中的 kind |
 | `onOAuthCallback` / `onPaymentCallback` | 已实现（M1） | — |
-| `onFocusTab` / `onNewTab` / `onNewTask` / `onOpenWorkspace` | **登记为不做** | 事件源是**壳自己的菜单/托盘/快捷键**（旧线由 Electron main 发）。本阶段壳没有这些入口的**发送方**，也没有窗口模型（多 tab 语义属 M4） |
+| `onFocusTab` / `onNewTab` / `onNewTask` / `onOpenWorkspace` | **登记为不做** | 事件源是**壳自己的菜单/托盘/快捷键**（旧线由 Electron main 发）。本阶段壳没有这些入口的**发送方**，也没有窗口模型（多 tab 语义属 M4）。**快捷键侧已改由渲染层自行承接（2026-12-16）**：`useAppKeyboard` 新增 `handlesMenuChannel` 选项，Tauri 运行时（`__TAURI_INTERNALS__` 存在）由应用内分发器处理 `channel: "menu"` 的 `Ctrl+N` / `Ctrl+O`。所以「壳不产出该事件」仍然成立，只是渲染层不再需要这个平台事件源 |
 | `onTaskNotificationClick` | **事件面仍不做；点击跳转已实现（2026-10-26，命令表第 8 行）** | 渲染层不需要逐次回调：壳在启动时注册一次 `on_action`，任何通知被点都直接 `show/unminimize/set_focus` 主窗口（Windows：toast 在屏时才上报）。「带任务 id 的点击回传到具体任务」仍无消费方，维持不做 |
 | `onWindowFullscreenChanged` | **登记为不做** | 壳**有**窗口事件的来源（`RunEvent::WindowEvent` + `is_fullscreen()`），但发它需要**新增一个事件名**（协议 + 注入层 + 生成物三处一起动）。本任务的授权是「复用既有通道」，新增通道属窗口模型（M4）的改动。**注意它没有随 §9.5 一起接上**：§9.5 的 chrome 状态里没有 `isFullscreen` 字段（声明如此），所以那个布尔值没有来源 |
 | `executeDesktopCommand` / `getDesktopWindowChromeState` / `onDesktopWindowChromeStateChanged` | **实现**（fix round，用户报障） | 见 §9.5：自绘标题栏依赖它们，而注入层从前把它们当「降级空操作 / 缺席」 |

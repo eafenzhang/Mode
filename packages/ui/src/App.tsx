@@ -129,6 +129,16 @@ export function App({
   const toggleSidePaneShortcutLabel = useShortcutCommandLabel("toggleSidePane");
   const openWorkspaceShortcutLabel = useShortcutCommandLabel("openWorkspace");
   const isLinuxDesktop = Boolean(isDesktop && !isMacDesktop && !isWindowsDesktop);
+  /**
+   * 是否运行在 Tauri 壳里。
+   *
+   * `isDesktop` 对 Electron 与 Tauri 都是 true，但两者的**菜单能力**不同：
+   * Electron 由 main 进程建原生菜单，Tauri 壳没有菜单实现。`channel: "menu"`
+   * 的快捷键（`Ctrl+N`/`Ctrl+O`）在 Tauri 线需要应用内兜底。
+   */
+  const isTauriRuntime =
+    typeof globalThis !== "undefined" &&
+    ("__TAURI__" in globalThis || "__TAURI_INTERNALS__" in globalThis);
   const supportsEmbeddedBrowser = explicitSupportsEmbeddedBrowser ?? Boolean(isDesktop);
   const { intl, locale, setLocale } = useModeIntl();
   const isOfficeMode = useIsOfficeMode();
@@ -930,26 +940,40 @@ export function App({
   const canPrimaryNavigationBack = workspaceMainView === "plugin-store" || canTaskNavBack;
   const shellPanelIds = useMemo(() => ["sidebar", "content"], []);
 
-  useAppKeyboard({
-    openCommandCenter: handleOpenQuickPick,
-    // 打开设置页：与设置入口按钮共用 tabStore.openSettingsTab；默认 ⌘,/Ctrl+,（系统惯例）
-    openSettings: openSettingsTab,
-    findInTask: handleOpenTaskFind,
-    toggleSidebar: () => runVisibleWorkspaceCommand(handleToggleSidebar),
-    switchTheme: handleSwitchTheme,
-    toggleTerminal: () => runVisibleWorkspaceCommand(handleToggleTerminalIfWritable),
-    // ⌥⌘B 与 header 最右侧按钮共用同一条 toggle 入口，
-    // 避免快捷键和按钮行为漂移；空面板的展示统一由 Open tab 空态承接。
-    toggleSidePane: () => runVisibleWorkspaceCommand(handleToggleSidePane),
-    previousConversation: handleSelectPreviousConversation,
-    nextConversation: handleSelectNextConversation,
-    navigateBack: canPrimaryNavigationBack
-      ? () => runVisibleWorkspaceCommand(handlePrimaryNavigationBack)
-      : null,
-    navigateForward: canTaskNavForward
-      ? () => runVisibleWorkspaceCommand(handleTaskNavForward)
-      : null,
-  });
+  useAppKeyboard(
+    {
+      openCommandCenter: handleOpenQuickPick,
+      // 打开设置页：与设置入口按钮共用 tabStore.openSettingsTab；默认 ⌘,/Ctrl+,（系统惯例）
+      openSettings: openSettingsTab,
+      findInTask: handleOpenTaskFind,
+      toggleSidebar: () => runVisibleWorkspaceCommand(handleToggleSidebar),
+      switchTheme: handleSwitchTheme,
+      toggleTerminal: () => runVisibleWorkspaceCommand(handleToggleTerminalIfWritable),
+      // ⌥⌘B 与 header 最右侧按钮共用同一条 toggle 入口，
+      // 避免快捷键和按钮行为漂移；空面板的展示统一由 Open tab 空态承接。
+      toggleSidePane: () => runVisibleWorkspaceCommand(handleToggleSidePane),
+      previousConversation: handleSelectPreviousConversation,
+      nextConversation: handleSelectNextConversation,
+      navigateBack: canPrimaryNavigationBack
+        ? () => runVisibleWorkspaceCommand(handlePrimaryNavigationBack)
+        : null,
+      navigateForward: canTaskNavForward
+        ? () => runVisibleWorkspaceCommand(handleTaskNavForward)
+        : null,
+      // 以下三条是 `channel: "menu"` 的命令：只有宿主**没有**原生菜单时才由本 hook 兜底
+      // （见下面 handlesMenuChannel）。桌面端此前没有菜单实现，导致侧栏标注的 Ctrl+N
+      // 完全不响应；动作与命令面板/侧栏按钮复用同一入口，行为不会漂移。
+      newTask: () => runVisibleWorkspaceCommand(() => handleCreateTaskIfWritable()),
+      openWorkspace: () => runVisibleWorkspaceCommand(onOpenWorkspace),
+      closeActiveContext: null,
+    },
+    {
+      // Tauri 线没有原生菜单（`apps/desktop-tauri` 里没有任何 menu 构建代码），
+      // menu 通道的快捷键必须由应用内分发器承接；Electron 线由 main 进程菜单触发，
+      // 这里不能重复处理，否则一次按键会执行两次。
+      handlesMenuChannel: isTauriRuntime,
+    },
+  );
 
   useEffect(() => {
     let disposed = false;

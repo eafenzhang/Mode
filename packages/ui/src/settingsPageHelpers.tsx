@@ -107,7 +107,6 @@ export function GeneralSectionContent({
   onModeInteractionBehaviorChange,
   onAskUserQuestionAutoResolutionEnabledChange = async () => {},
   onModelIoFullRetentionEnabledChange = async () => {},
-  onOpenOnboardingDialog,
   onOpenDataRootImport,
 }: {
   localePreference: LocalePreference;
@@ -171,7 +170,6 @@ export function GeneralSectionContent({
   onModeInteractionBehaviorChange: (behavior: ModeInteractionBehavior) => Promise<void>;
   onAskUserQuestionAutoResolutionEnabledChange?: (enabled: boolean) => Promise<void>;
   onModelIoFullRetentionEnabledChange?: (enabled: boolean) => Promise<void>;
-  onOpenOnboardingDialog: () => void;
   onOpenDataRootImport?: () => void;
 }) {
   const { intl } = useModeIntl();
@@ -872,20 +870,6 @@ export function GeneralSectionContent({
               onSelectDataBaseDir={onSelectDataBaseDir}
               {...(onOpenDataRootImport ? { onOpenDataRootImport } : {})}
             />
-          }
-        />
-      </SettingsGroupCard>
-
-      <SettingsGroupCard>
-        <SettingsRow
-          label={intl.formatMessage({ id: "settings.onboarding" })}
-          description={intl.formatMessage({
-            id: "settings.onboardingDescription",
-          })}
-          control={
-            <Button type="button" size="lg" variant="outline" onClick={onOpenOnboardingDialog}>
-              {intl.formatMessage({ id: "settings.onboardingOpen" })}
-            </Button>
           }
         />
       </SettingsGroupCard>

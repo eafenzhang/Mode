@@ -32,7 +32,7 @@ use host_channels::{
     MEDIA_PREVIEW_CHANNEL,
     MEMORY_CHANNEL, MODE_AGENT_CHANNEL, MODE_TASK_CHANNEL, PLUGIN_SYNC_CHANNEL, SETTING_CHANNEL,
     SETTINGS_SYNC_CHANNEL, SKILLS_CHANNEL, SKILL_SYNC_CHANNEL, SUBAGENTS_CHANNEL, SYSTEM_CHANNEL,
-    TERMINAL_CHANNEL, USAGE_STATS_CHANNEL, WINDOW_CONTROLLER_CHANNEL,
+    TERMINAL_CHANNEL, WINDOW_CONTROLLER_CHANNEL,
 };
 use rpc_host::{ChannelServer, FrameRoute, FrameRouter, LocalScopeRegistry};
 use std::sync::Arc as StdArc;
@@ -107,7 +107,13 @@ fn is_owned_channel(name: &str) -> bool {
             | GIT_CHANNEL
             | GIT_CHECKPOINT_CHANNEL
             | PLUGIN_SYNC_CHANNEL
-            | USAGE_STATS_CHANNEL
+            // `USAGE_STATS_CHANNEL` 刻意不在此列：壳内只实现 `getProviderBalanceSnapshot`
+            // 一个命令，而 TS 的 `IUsageStatsService` 有 9 个（`getAppUsageSnapshot` /
+            // `getCodingPlanUsageSnapshot` / `getCodingPlanResetStatus` /
+            // `getSnapshot` / `getEntitlementSnapshot` …）。
+            // 接管后其余命令一律回 `unknown command`，设置页的「使用统计」直接报错
+            //（实测：无法读取用量统计）。与 `mode-session` 同一处置原则——命令面补齐前
+            // 留给 Node 的完整实现。规范见 docs/specs/usage-stats-service.md §0。
             | MODE_TASK_CHANNEL
             | WINDOW_CONTROLLER_CHANNEL
             // `LAN_ACCESS_CHANNEL` 刻意不在此列：LAN 的**功能面**（手机 Web `/ws`、
@@ -159,7 +165,8 @@ fn default_owned_channels() -> Vec<String> {
         GIT_CHANNEL,
         GIT_CHECKPOINT_CHANNEL,
         PLUGIN_SYNC_CHANNEL,
-        USAGE_STATS_CHANNEL,
+        // 同 `is_owned_channel`：壳内只实现 `getProviderBalanceSnapshot`（1/9），
+        // 其余命令会让设置页「使用统计」报 unknown command → 留给 Node。
         MODE_TASK_CHANNEL,
         WINDOW_CONTROLLER_CHANNEL,
         // 同 `is_owned_channel`：`lan-access` 留在 Node —— 它的功能面（手机 Web、
@@ -661,9 +668,11 @@ mod tests {
         // 回退过的频道必须从两份名单同时移除，否则会「接管但不实现」。
         // - `remote`：壳内只注册 lan，v3/ssh/wsl/docker 未迁（5f62dfa 回退）；
         // - `lan-access`：壳内只迁了管理面，手机 Web/v3 直连/远程桌面媒体未迁；
-        // - `mode-session`：壳内只覆盖 readSession（1/20 命令）。
+        // - `mode-session`：壳内只覆盖 readSession（1/20 命令）；
+        // - `usage-stats`：壳内只覆盖 getProviderBalanceSnapshot（1/9 命令），
+        //   接管后设置页「使用统计」报 unknown command（2026-12-16 实测）。
         let shared: Vec<&str> = host_channels::service_channel_names();
-        for name in ["remote", "lan-access", "mode-session"] {
+        for name in ["remote", "lan-access", "mode-session", "usage-stats"] {
             assert!(
                 !is_owned_channel(name),
                 "{name} 已回退到 Node，is_owned_channel 不应再认它"

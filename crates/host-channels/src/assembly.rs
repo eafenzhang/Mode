@@ -618,7 +618,10 @@ pub fn service_channel_names() -> Vec<&'static str> {
         PLUGIN_SYNC_CHANNEL,
         MODE_TASK_CHANNEL,
         WINDOW_CONTROLLER_CHANNEL,
-        USAGE_STATS_CHANNEL,
+        // `USAGE_STATS_CHANNEL` 不在批量名单里：壳内只实现 `getProviderBalanceSnapshot`，
+        // 而 TS 的 `IUsageStatsService` 有 9 个命令。接管后设置页「使用统计」会因
+        // `getAppUsageSnapshot` 报 unknown command。命令面补齐前留给 Node。
+        // （`build_channel` 的该分支保留，供将来整体迁移后复用。）
         MCP_SYNC_CHANNEL,
         AGENT_HEALTH_CHANNEL,
         HOOKS_CHANNEL,
