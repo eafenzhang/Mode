@@ -114,7 +114,6 @@ import {
   type ModeTaskMode,
 } from "@mode/shared";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import { emptyAppUsageSnapshot } from "#src/usage-stats/emptyAppUsageSnapshot.js";
 import { createOfficialMcpIssuanceAudit } from "#src/official-mcp/officialMcpIssuanceAudit.js";
 import type {
   AccountRequestAuthMaterial,
@@ -3746,28 +3745,32 @@ export function createModeAgentService(
     },
 
     async getAppUsageStats(params: ModeAgentAppUsageParams) {
-      // usage 表位于全局 session 库；复用任意已连接的 workspace client 即可拿到全应用范围数据。
-      const active = activeClientsByWorkspaceKey.values().next().value;
-      if (!active) {
-        // 没有活跃会话 ≠ 统计不可用。此前这里抛 `no_active_workspace`，UI 把它渲染成
-        // 「无法读取用量统计。请稍后重试，或检查网络和供应商配置」—— 刚安装、还没发过
-        // 消息的用户看到的是一个误导性的错误态。
-        //
-        // 用量是**全应用**范围的历史数据，与「当前有没有打开会话」无关；没有 client 时
-        // 无法查询，但正确语义是「查询结果为空」，由 UI 的 `settings.usage.emptyTitle`
-        // （还没有可展示的数据）承接。`timeZone` 可选，缺省用本机时区回填。
-        return emptyAppUsageSnapshot(
-          params.range,
-          params.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
-        );
-      }
-      // usage/stats → v4/usage/stats（additive query，事实源在 CLI usage store，
-      // 载荷同形；旧词消费清零，CLI 旧 case 留到旧词删除之时）。
-      return active.client.request(
+      // 用量是**全应用**范围的历史数据（`turn_usage` 在全局 session 库），与「当前有没有
+      // 打开会话」无关。因此不能要求 workspace 有活跃 client：
+      //
+      // - 上一版直接抛 `no_active_workspace`：刚装好、还没发过消息的用户看到
+      //   「无法读取用量统计。请稍后重试，或检查网络和供应商配置」，是误导性错误态。
+      // - 只回空快照（我 12-16 的第一版修法）同样错：用户**有**历史数据、只是当前没开
+      //   会话时会被显示成 0，把真实数据藏起来。
+      //
+      // 正确做法与控制面方法同款：先复用任一本地活跃 runtime，没有就借管理面 runtime
+      // 查库（`resolveGlobalSavedWorkflowCarrier` 已经是这个模式，直接复用）。
+      const carrier = await resolveGlobalSavedWorkflowCarrier();
+      const snapshot = await carrier.client.request(
         V4_METHODS.usageStats,
         { range: params.range, timeZone: params.timeZone },
         v4UsageStatsResultSchema,
       );
+      // 留一条 debug 级痕迹：这条链路踩过三类坑（没用控制面 carrier、carrier 读错
+      // 数据根、agent 二进制陈旧），出问题时先看这里能省一整轮排查。debug 级在
+      // 生产不落盘，不增加正常运行的日志量。
+      logger.debug(undefined, "[usage] getAppUsageStats", {
+        range: params.range,
+        carrier: carrier.workspace.workspacePath,
+        totalTokens: snapshot.summary.totalTokens,
+        totalTurns: snapshot.summary.totalTurns,
+      });
+      return snapshot;
     },
 
     async getTaskTokenUsage(params: ModeAgentTaskTokenUsageParams) {

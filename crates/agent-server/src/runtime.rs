@@ -1377,6 +1377,29 @@ impl SessionRuntime {
         self.shared.events.current_seq()
     }
 
+    /// 最近一次失败的 `control.lastError` 投影（§5.9a）。
+    ///
+    /// 只从 `Live.last_error`（落库时保留的原始文案）构造，**不**做 DB 回查——
+    /// 冷会话的回落由调用方负责（`server.rs` / `v4_frames.rs` 的
+    /// `last_turn_error`），这样暖会话仍能给出 `turn.failed` 的原文，而不是
+    /// 一句由错误码拼出来的概括。
+    pub fn last_error(&self) -> Option<agent_protocol::v4_snapshot::SessionErrorInfo> {
+        let live = self.shared.lock();
+        let message = live.last_error.clone()?;
+        Some(agent_protocol::v4_snapshot::SessionErrorInfo {
+            code: "runtime_error".to_string(),
+            message,
+            recoverable: false,
+            at: serde_json::Number::from(live.updated_at),
+            source: agent_protocol::v4_snapshot::ErrorSource::Runtime,
+            trace_id: None,
+            detail: None,
+            underlying_error_message: None,
+            underlying_error_detail: None,
+            attribution: None,
+        })
+    }
+
     /// 已提交（已落库）的事件 seq 高水位；v4 快照的稳定水位。
     pub fn committed_event_seq(&self) -> u64 {
         self.shared.events.committed_seq()

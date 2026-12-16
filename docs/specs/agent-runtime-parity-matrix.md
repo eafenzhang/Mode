@@ -56,8 +56,9 @@
 - **automation（1）**：`automationRuntime`
 - **host/转不动（5）**：`conversationMirrorService`、`importedClaudeRecovery`、
   `nonCliAcpRetirement`、`conversation-typing-bubble`、`mode-stdio-transport-bad-frame`
-- **misc（6）**：`credential-service`、`wecom-registration`、`weixin-provider-self-id`、
-  `windowsCuaDevRootContract`、`settings-user-nickname`、`setting-retired-provider-family-domain`
+- **misc（8）**：`credential-service`、`credential-cipher`、`wecom-registration`、
+  `weixin-provider-self-id`、`windowsCuaDevRootContract`、`settings-user-nickname`、
+  `setting-retired-provider-family-domain`、`usage-empty-snapshot`
 
 </details>
 

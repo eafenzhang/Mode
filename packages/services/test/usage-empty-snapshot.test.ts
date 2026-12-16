@@ -1,13 +1,17 @@
 /**
- * 「没有活跃 workspace 时的用量快照」形状守卫。
+ * 「没有数据」的用量快照形状守卫。
  *
- * 背景（2026-12-16 实测缺陷）：`getAppUsageStats` 在没有活跃 workspace client 时
- * 抛 `no_active_workspace`，UI 把它渲染成「无法读取用量统计。请稍后重试，或检查
- * 网络和供应商配置」——刚装好、还没发过消息的用户看到的是误导性错误态。
+ * 背景（2026-12-16 两次迭代，结论要按最终的来）：
+ * 1. 原本 `getAppUsageStats` 没有活跃 workspace client 时抛 `no_active_workspace`，
+ *    UI 渲染成「无法读取用量统计。请稍后重试，或检查网络和供应商配置」——误导性错误态。
+ * 2. 第一版修法是直接返回空快照，但那会把「用户有历史数据、只是当前没开会话」显示成 0，
+ *    等于藏起真实数据（真机实测：库里有 2385 tokens，界面显示 0）。
+ * 3. 最终修法是让 `getAppUsageStats` 复用控制面 runtime 去查库
+ *    （`resolveGlobalSavedWorkflowCarrier`），**不再**走空快照分支。
  *
- * 修法：改返回结构完整的空快照，由 UI 的 `settings.usage.emptyTitle` 空态承接。
- * 风险在于「空快照」是手写字面量，schema 加字段时会静默漏填（zod 校验只在运行时
- * 消费处才报，UI 会退化成整块不渲染）。这里直接校验**生产函数**的输出。
+ * 所以这个 helper 现在只有在「真的查不到任何数据」的场景才用得上；它仍然值得保留，
+ * 因为空快照是手写字面量，schema 加字段时会静默漏填（zod 只在运行时消费处才报，
+ * UI 会退化成整块不渲染）。这里直接校验**生产函数**的输出。
  */
 import assert from "node:assert/strict";
 import test from "node:test";

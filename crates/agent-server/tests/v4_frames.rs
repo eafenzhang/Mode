@@ -717,3 +717,200 @@ fn workspace_config_subscribe_emits_snapshot_frame() {
     assert_eq!(payload["snapshot"]["config"]["configOptions"], json!([]));
     assert_eq!(payload["snapshot"]["config"]["slashCommands"], json!([]));
 }
+
+/// 2026-12-16 缺陷回归：`v4/usage/stats` 的 summary 必须反映 `turn_usage` 的真实用量。
+///
+/// 三个旧缺陷的合体守卫（见 `docs/specs/agent-c4-contract.md` §5.9a）：
+/// 1. `totalTokens` 只读 `model_usage`（普通 turn 永不写该表）→ 恒为 0；
+/// 2. turn 聚合缺 `group by session_id` → 多会话时只剩 1 行；
+/// 3. `currentStreakDays`/`longestStreakDays` 用 `days_active.min(1)` 硬压成 1。
+///
+/// 做法：先用一次 `session/create` 让 store 建库，再直接往 `turn_usage` 里
+/// seed「两个会话、跨三天、含一次失败」的行——这是唯一能精确控制日期与
+/// 会话数的方式（真跑 turn 无法回填历史日期）。
+#[test]
+fn usage_stats_aggregates_turn_usage_across_sessions_and_days() {
+    let root = TempRoot::new("usage-stats-agg");
+    let data_root = root.path().join(".mode");
+    // 先建库：session/create 会跑启动存储门。
+    let create = request_line(
+        1,
+        "session/create",
+        serde_json::json!({
+            "sessionId": "sess_agg_a",
+            "workspace": { "workspacePath": WORKSPACE, "workspaceKey": WORKSPACE },
+        }),
+    );
+    let (responses, _) = drive(&root, create.clone());
+    assert!(
+        responses.contains_key(&1),
+        "session/create 必须有响应（否则库没建起来）"
+    );
+
+    let db_path = data_root.join("cli").join("db").join("db.sqlite");
+    assert!(db_path.exists(), "期望会话库落在 {}", db_path.display());
+    {
+        let connection = rusqlite::Connection::open(&db_path).expect("open db");
+        // 第二个会话也要有一行 session（turn_usage.session_id 有外键）。
+        connection
+            .execute(
+                "insert into session (id, project_id, workspace_id, slug, directory, path, title, version, permission, time_created, time_updated)
+                 values ('sess_agg_b', 'proj', ?1, 'sess_agg_b', ?1, ?1, '第二会话', '0.0.0', '{}', 1, 1)",
+                [WORKSPACE],
+            )
+            .expect("seed session b");
+        // 三天、两会话、一次失败。`computed_total_tokens` 之和 = 100+200+300 = 600。
+        type TurnSeed<'a> = (&'a str, &'a str, &'a str, i64, i64, i64, i64, i64);
+        let rows: [TurnSeed; 3] = [
+            // (session, turn, status, started_at, total, input, output, reasoning)
+            ("sess_agg_a", "t1", "completed", 1_797_249_600_000, 100, 80, 20, 5),
+            ("sess_agg_a", "t2", "error", 1_797_336_000_000, 200, 150, 50, 0),
+            ("sess_agg_b", "t3", "completed", 1_797_422_400_000, 300, 250, 50, 10),
+        ];
+        for (session, turn, status, started_at, total, input, output, reasoning) in rows {
+            connection
+                .execute(
+                    "insert into turn_usage (session_id, turn_id, status, started_at, completed_at,
+                        duration_ms, model_request_count, input_tokens, output_tokens,
+                        reasoning_tokens, computed_total_tokens, error_type, error_code)
+                     values (?1, ?2, ?3, ?4, ?5, 1000, 1, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    rusqlite::params![
+                        session,
+                        turn,
+                        status,
+                        started_at,
+                        started_at + 1000,
+                        input,
+                        output,
+                        reasoning,
+                        total,
+                        if status == "error" { Some("unknown_error") } else { None },
+                        if status == "error" { Some("UNKNOWN_ERROR") } else { None },
+                    ],
+                )
+                .expect("seed turn_usage");
+        }
+    }
+
+    // 再起一次 stdio（复用同一个 data root），查 usage/stats。
+    let query = request_line(
+        1,
+        "v4/usage/stats",
+        serde_json::json!({ "range": "30d" }),
+    );
+    let (responses, _) = drive(&root, query);
+    let stats = &responses[&1];
+    let summary = &stats["summary"];
+
+    // 缺陷 1：累计 token 必须等于 turn_usage 的 sum，而不是 model_usage 的 0。
+    assert_eq!(
+        summary["totalTokens"],
+        json!(600),
+        "累计 Token 必须来自 turn_usage（model_usage 对普通 turn 恒空）：{stats}"
+    );
+    assert_eq!(summary["inputTokens"], json!(480));
+    assert_eq!(summary["outputTokens"], json!(120));
+    // 缺陷 2 的直接证据：两会话必须都算进来。
+    assert_eq!(summary["totalSessions"], json!(2), "两个会话都要计入");
+    assert_eq!(summary["totalTurns"], json!(3), "三个 turn 都要计入");
+    // reasoning/cache 不再硬编码 0。
+    assert_eq!(summary["reasoningTokens"], json!(15));
+    // 缺陷 2：三天都是 active，且是连续的三天。
+    assert_eq!(summary["activeDays"], json!(3));
+    assert_eq!(
+        summary["longestStreakDays"],
+        json!(3),
+        "最长连续天数是 3 天，不是 days_active.min(1)=1"
+    );
+    // 失败 turn 计数（旧实现 modelErrors 恒 0）。
+    assert!(
+        summary["modelErrorRate"].as_i64().unwrap_or(0) > 0,
+        "有一次失败 turn，modelErrorRate 必须非 0：{summary}"
+    );
+    // heatmap 的 cell 必须带 token（旧实现写死 0，图永远空白）。
+    let weeks = stats["heatmap"]["weeks"].as_array().expect("weeks");
+    let cell_tokens: i64 = weeks
+        .iter()
+        .filter_map(|week| week["days"].as_array())
+        .flatten()
+        .filter_map(|cell| cell.as_object())
+        .filter_map(|cell| cell["totalTokens"].as_i64())
+        .sum();
+    assert_eq!(
+        cell_tokens, 600,
+        "heatmap 各日 token 之和必须等于总量（旧实现全是 0）"
+    );
+}
+
+/// 2026-12-16 缺陷回归：失败的 turn 必须在 `control.lastError` 里带出原因。
+///
+/// 背景（`docs/specs/agent-c4-contract.md` §5.9a）：`TurnFailed` 投影以前写死
+/// `last_error: None`，而 UI 的 composer 错误横幅只读 `snapshot.control.lastError`
+/// ——失败后界面零提示、零重试按钮，用户只看到自己那条消息悬着。
+///
+/// 这里验的是**冷快照**路径（无 runtime，靠 `turn_usage` 回落）：seed 一行
+/// `status='error'`，再订阅，快照必须带回非 null 的 lastError。
+#[test]
+fn snapshot_surfaces_last_error_from_persisted_turn_failure() {
+    let root = TempRoot::new("last-error");
+    let data_root = root.path().join(".mode");
+    let create = request_line(
+        1,
+        "session/create",
+        serde_json::json!({
+            "sessionId": "sess_last_error",
+            "workspace": { "workspacePath": WORKSPACE, "workspaceKey": WORKSPACE },
+        }),
+    );
+    let (responses, _) = drive(&root, create);
+    assert!(responses.contains_key(&1), "session/create 必须有响应");
+
+    let db_path = data_root.join("cli").join("db").join("db.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&db_path).expect("open db");
+        connection
+            .execute(
+                "insert into turn_usage (session_id, turn_id, status, started_at, completed_at,
+                    duration_ms, model_request_count, computed_total_tokens, error_type, error_code)
+                 values ('sess_last_error', 'turn_x', 'error', 1000, 2000, 1000, 1, 0,
+                    'unknown_error', 'invalid_response')",
+                [],
+            )
+            .expect("seed failed turn");
+    }
+
+    // 重新起 stdio（无 runtime）→ 冷快照。
+    let subscribe = request_line(
+        1,
+        "v4/conversation/subscribe",
+        serde_json::json!({
+            "topic": "conversation/sess_last_error",
+            "connectionId": "conn-le",
+            "clientMode": "desktop-continuous",
+        }),
+    );
+    let (_responses, notifications) = drive(&root, subscribe);
+    let frames = v4_frames(&notifications);
+    let snapshot = &frames
+        .first()
+        .expect("要有初始快照帧")
+        .get("params")
+        .and_then(|params| params.get("frame"))
+        .and_then(|frame| frame.get("payload"))
+        .and_then(|payload| payload.get("snapshot"))
+        .expect("快照载荷");
+
+    let last_error = &snapshot["control"]["lastError"];
+    assert!(
+        !last_error.is_null(),
+        "失败的 turn 必须投影出 control.lastError，否则 UI 完全看不到失败原因：{snapshot}"
+    );
+    assert_eq!(last_error["code"], json!("invalid_response"));
+    assert_eq!(last_error["source"], json!("runtime"));
+    assert!(
+        last_error["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "message 不能是空串（UI 会渲染成空白提示）"
+    );
+}

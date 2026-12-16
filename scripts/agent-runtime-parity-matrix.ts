@@ -99,6 +99,9 @@ const RULES: readonly ClassificationRule[] = [
       "windowsCuaDevRootContract.test.ts",
       "settings-user-nickname.test.ts",
       "setting-retired-provider-family-domain.test.ts",
+      // 空用量快照的形状守卫（zod schema 字段级校验）：属协议投影面，
+      // 不是 stdio 运行时事件面，因此 not-applicable。
+      "usage-empty-snapshot.test.ts",
     ]),
   },
 ];

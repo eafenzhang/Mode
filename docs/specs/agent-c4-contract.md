@@ -835,7 +835,7 @@ T4 分三个切片落地：
 | `createdAtSeq`       | 用 message/part 的 DB `sequence` 近似事件 seq（oracle 是事件序号）。                                                                     | §5.5      |
 | 行种类               | 只产 turnHeader/userInput/assistantText/toolCall；reasoning/artifact/hook/timelineMarker 未接。                                          | §5.5      |
 | 增量 upsert 行       | `row.upserted` 的工具/turnHeader/assistantText 行只带 rowId+status 等少数键（base 字段补 0），不是完整行替换；消费方需按 rowId 合并。    | §5.4      |
-| cold 快照事实        | 无 runtime 时 `usage.contextWindow=null`、cumulative 全 0、control.activeWorks=[]、lastError=null；oracle 暖会话有 contextWindow。       | §5.4      |
+| cold 快照事实        | 无 runtime 时 `usage.contextWindow=null`、cumulative 全 0、control.activeWorks=[]；oracle 暖会话有 contextWindow。`control.lastError` 见 §5.9a。       | §5.4      |
 | availability/routing | fork 恒 `forkTargetNotStable`；compact 恒 `idleCannotCompact`；running 时 inputRouting=`enqueue`/sendQueuedNow 允许（oracle 未逐一录）。 | §5.4      |
 | sessions-index live  | 只发初始快照帧；`session.upserted/removed` 增量未接。                                                                                    | §5.4      |
 | fileChanges          | 从 turn 内 Write/Edit tool part 投影路径/增删行/writeCount/toolNames/hunks；hunk 行号与行计数为近似值（无基线快照）。target 必须是当前投影的 turnHeader，否则 `proto.staleTarget`。 | §5.5 |
@@ -844,6 +844,56 @@ T4 分三个切片落地：
 | workflow artifacts   | artifacts 恒空清单；workspace nodes 恒空；nodeResult 恒 `fault.workflowRun.nodeNotFound`（本波执行器不产 artifact/node 行）。            | §4.4      |
 | 附件→模型内容        | `sendText` 的 attachments 只做 ref 授权与保存；agent-core 的 user message 尚无附件 part 面，未注入模型请求（后续切片）。                 | §5.2/§5.7 |
 | 附件成功读差异       | oracle 对同 session 的 read/preview 也报未授权（缺陷）；Rust 按正确行为返回字节/本地路径（裁决②）。                                      | §5.3      |
+
+### 5.9a `control.lastError` 与 usage 聚合口径（2026-12-16 缺陷修复）
+
+**背景**：真机实测（真实 provider，工具调用触发 `turn.failed`）发现三个缺陷：
+
+1. **turn 失败时 UI 完全静默**。`v4_projection.rs` 的 `TurnFailed` 分支发
+   `phase: "error"` 但 `last_error: None`；UI 的 `composerError` 只读
+   `snapshot.control.lastError`（`packages/ui/src/v4/SessionPane.tsx`），于是
+   失败后界面零提示、零重试按钮，用户只看到自己那条消息悬着。
+   更根本的是 `SessionErrorInfo` 在 `crates/` 里**从未被构造过**——`lastError`
+   全项目恒为 `None`（`build_snapshot`、`TurnCompleted`、`TurnFailed` 三处都写死）。
+
+2. **使用统计「累计 Token 数」恒为 0**。`handle_usage_stats` 的 `summary.total_tokens`
+   只取 `model_usage` 表，但**普通过话永不写该表**——`record_model_usage` 只被
+   `record_goal_model_usage` 调用（服务 goal 任务）。同一 handler 另有 5 处硬编码零
+   （`reasoning_tokens`、`cache_creation_tokens`、`cache_read_tokens`、
+   `peak_day`/heatmap 的 token、`model_errors`），`favoriteModel` 也因此恒 `None`。
+
+3. **turn 聚合缺 `group by`**。原 SQL 同时出现聚合函数与裸列
+   （`session_id`、`started_at`）且无 `group by`，SQLite 语义是「任选一行」，
+   `turn_rows` 恒只有 1 条，导致 `total_turns` / `active_days` /
+   `current_streak_days` 在多会话下失真（原实现还额外用 `.min(1)` 把连续天数截断到 1）。
+
+**规则**（Rust 侧行为契约）：
+
+- `control.lastError` 在 turn 失败后**必须非 null**，直到下一次 turn 开始或会话
+  重新加载。`SessionErrorInfo` 各字段口径：
+  - `code`：优先 `TurnFailedPayload.error.code`，其次 `error.type`，兜底
+    `"runtime_error"`（与既有 `emit_turn_failed` 的 `runtime_error` 同口径）。
+  - `message`：`TurnFailedPayload.error.message`，空串兜底
+    `"session turn failed"`（不返回空串——UI 会渲染成空白提示）。
+  - `source`：按 `error.attribution` 是否指向 provider 判定
+    （有 `providerId`/`statusCode` → `provider`；否则 `runtime`）。
+  - `recoverable`：`error.retryable == Some(true)`。
+  - `at`：失败发生时刻（毫秒）。
+  - 可选字段（`detail`/`traceId`/`underlyingErrorMessage`/`attribution`）有则透传。
+- 冷快照（无 runtime）仍按原登记 `lastError=null`；但**已落库的会话**在
+  `turn_usage.status='error'` 时，快照读取路径应能带回最后一次失败的
+  `code`/`message`（不依赖 runtime 进程存活）。
+- `v4/usage/stats` 的 `summary` 必须反映**已落库的真实用量**：
+  `total_tokens`/`input_tokens`/`output_tokens`/`reasoning_tokens`/
+  `cache_creation_tokens`/`cache_read_tokens` 从 `turn_usage` 聚合
+  （该表对普通 turn 恒有写入；`model_usage` 只覆盖 goal 与 compact 路径，
+  作为补充来源而非唯一来源）。`model_errors` 从 `turn_usage.status='error'` 计数。
+- turn 级聚合必须 `group by session_id`（`total_sessions`、`active_days`、
+  `current_streak_days` 依赖按会话/按日分组），不得用裸列 + 聚合混用。
+
+**验收**：真实 provider 触发一次 `turn.failed` 后，UI 必须显示错误横幅与可读消息；
+一次成功 turn 后「使用统计」的累计 Token 数必须等于 `turn_usage` 的
+`sum(computed_total_tokens)`（而非 0）。
 
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 

@@ -34,7 +34,7 @@ use agent_protocol::v4_queries::{
 use agent_protocol::v4_sessions_index::{
     SessionSummary, SessionsIndexSnapshot, SESSIONS_INDEX_TOPIC_PREFIX,
 };
-use agent_protocol::v4_snapshot::{GoalState, GoalStatus};
+use agent_protocol::v4_snapshot::{GoalState, GoalStatus, SessionErrorInfo};
 use agent_protocol::v4_transport::{
     ConversationSubscribeAck, ConversationSubscribeParams, ConversationSubscribeResult,
     SubscribeMode, V4ClientMode, V4_CONVERSATION_SUBSCRIBE_METHOD,
@@ -263,6 +263,12 @@ pub(crate) fn handle_conversation_subscribe(
         workflow_runs: None,
         rows,
         context_window: None,
+        // 暖会话优先用 runtime 的原始文案；没有 runtime（冷启动/已退出）时回落 DB
+        // 里最后一次失败。两边都无事实 → null（§5.9a）。
+        last_error: server
+            .find_runtime(session_id)
+            .and_then(|runtime| runtime.last_error())
+            .or_else(|| last_turn_error(&db_path_of(server).ok()?, session_id)),
     });
     let subscription_id = format!(
         "sub-{}-{}-1",
@@ -335,6 +341,51 @@ fn subagent_children(db_path: &Path, session_id: &str) -> Vec<String> {
 }
 
 use std::path::Path;
+
+/// 冷/暖快照的 `control.lastError`：DB 里最后一次失败的 turn。
+///
+/// 为什么读 DB 而不只读 runtime：`Live.last_error` 是进程内状态，随进程消失。
+/// 用户重启后再打开会话，如果只靠 runtime，「上次为什么失败」就查不到——而
+/// `turn_usage` 已经把 `status/error_type/error_code/completed_at` 落库了。
+///
+/// 口径见 `docs/specs/agent-c4-contract.md` §5.9a：
+/// - 只看该会话**最后一行**失败记录（不回溯历史，避免把早已恢复的旧错误顶上来）。
+/// - `turn_usage` 没存原始错误文案，因此 `message` 只能由 `error_code`/`error_type`
+///   组合；这与 live 快照（有 `turn.failed` 原始 message）是已登记的信息量差异。
+pub(crate) fn last_turn_error(db_path: &Path, session_id: &str) -> Option<SessionErrorInfo> {
+    let connection =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    let mut statement = connection
+        .prepare(
+            "select error_code, error_type, completed_at from turn_usage \
+             where session_id = ?1 and status = 'error' \
+             order by started_at desc limit 1",
+        )
+        .ok()?;
+    let (code, error_type, completed_at): (Option<String>, Option<String>, Option<i64>) = statement
+        .query_row([session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .ok()?;
+    let code = code
+        .or(error_type)
+        .unwrap_or_else(|| "runtime_error".to_string());
+    Some(SessionErrorInfo {
+        // 文案必须说明「这是历史失败」，否则用户会以为当前这条消息刚刚失败。
+        message: format!("上一次执行失败（{code}）"),
+        code,
+        // 落库事实里没有重试结论；按不可恢复处理，避免 UI 给出必然失败的重试入口。
+        recoverable: false,
+        at: Number::from(completed_at.unwrap_or(0)),
+        source: agent_protocol::v4_snapshot::ErrorSource::Runtime,
+        trace_id: None,
+        detail: None,
+        underlying_error_message: None,
+        underlying_error_detail: None,
+        attribution: None,
+    })
+}
 
 fn subscribe_sessions_index(
     server: &AgentServer,
@@ -872,6 +923,101 @@ fn day_of(ms: i64) -> String {
         .to_string()
 }
 
+/// heatmap cell 的 4 档温度（0–4）。
+///
+/// 以**窗口内峰值**为分母而非固定阈值：新用户一天几百 token 与重度用户一天几十万
+/// token 都应有可区分的热度。峰值为 0（无数据）时统一 0。
+fn heat_level(tokens: i64, peak: i64) -> u8 {
+    if tokens <= 0 || peak <= 0 {
+        return 0;
+    }
+    // 25% / 50% / 75% 三档切分，向上取整避免「有一点点用量却显示最浅」。
+    let ratio = tokens as f64 / peak as f64;
+    if ratio >= 0.75 {
+        4
+    } else if ratio >= 0.5 {
+        3
+    } else if ratio >= 0.25 {
+        2
+    } else {
+        1
+    }
+}
+
+/// 连续天数。`current = true` 时从今天往回数（今天没用过则从昨天起算，
+/// 符合「连续使用」的常见语义）；`false` 时返回窗口内最长连续区间。
+fn streak_days(by_day: &BTreeMap<String, (i64, i64, i64)>, now_ms: i64, current: bool) -> i64 {
+    if by_day.is_empty() {
+        return 0;
+    }
+    let days: Vec<&String> = by_day.keys().collect();
+    if !current {
+        // 最长连续：按日期升序扫描，相邻相差 1 天则累加。
+        let mut longest = 1i64;
+        let mut run = 1i64;
+        for pair in days.windows(2) {
+            if day_gap_days(pair[0], pair[1]) == 1 {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 1;
+            }
+        }
+        return longest;
+    }
+    // 当前连续：从今天（或昨天）开始往前数。
+    let today = day_of(now_ms);
+    let yesterday = day_of(now_ms - 86_400_000);
+    let Some(last) = days.last() else {
+        return 0;
+    };
+    if **last != today && **last != yesterday {
+        return 0;
+    }
+    let mut streak = 1i64;
+    let mut cursor = (*last).clone();
+    for day in days.iter().rev().skip(1) {
+        if day_gap_days(day, &cursor) == 1 {
+            streak += 1;
+            cursor = (*day).clone();
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
+/// 两个 `YYYY-MM-DD` 之间相差的天数（后者减前者）；解析失败返回 -1。
+///
+/// 不引入日期库：用 Howard Hinnant 的 `days_from_civil` 公历算法，
+/// 只依赖 `YYYY-MM-DD` 三个整数。
+fn day_gap_days(earlier: &str, later: &str) -> i64 {
+    fn to_ymd(day: &str) -> Option<(i64, i64, i64)> {
+        let mut parts = day.split('-');
+        Some((
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ))
+    }
+    fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+        // Howard Hinnant 的 days_from_civil（公历）。
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = if year >= 0 { year } else { year - 399 } / 400;
+        let yoe = year - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+    match (to_ymd(earlier), to_ymd(later)) {
+        (Some((y1, m1, d1)), Some((y2, m2, d2))) => {
+            days_from_civil(y2, m2, d2) - days_from_civil(y1, m1, d1)
+        }
+        _ => -1,
+    }
+}
+
 pub(crate) fn handle_usage_stats(
     server: &AgentServer,
     params: Value,
@@ -895,11 +1041,11 @@ pub(crate) fn handle_usage_stats(
     } else {
         now_ms - range_days * 86_400_000
     };
-    // model_usage 聚合。
+    // model_usage 聚合（只覆盖 goal / compact 路径；普通 turn 不写这张表）。
     let mut model_statement = connection
         .prepare(
             "select model_id, coalesce(sum(computed_total_tokens),0), coalesce(sum(input_tokens),0), \
-             coalesce(sum(output_tokens),0), count(*), started_at from model_usage \
+             coalesce(sum(output_tokens),0), count(*), min(started_at) from model_usage \
              where started_at >= ?1 group by model_id",
         )
         .map_err(|error| ServerError::internal(error.to_string()))?;
@@ -917,12 +1063,20 @@ pub(crate) fn handle_usage_stats(
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
     let total_model_tokens: i64 = model_rows.iter().map(|(_, tokens, ..)| *tokens).sum();
+    // turn_usage 是**普通 turn** 的用量真源（每个 turn 恒有一行；`model_usage`
+    // 只有 goal/compact 路径写）。2026-12-16 修的缺陷：summary 只读 model_usage，
+    // 于是用真实 provider 跑完一次普通对话后「累计 Token 数」仍是 0（实测 2385 → 0）。
+    //
+    // 分组口径：**按会话**（下面的 `total_sessions`/`active_days`/连续天数都按会话
+    // 与按日聚合）。原 SQL 把 `session_id`、`started_at` 裸列与聚合函数混用且漏写
+    // `group by`，SQLite 语义是「任选一行」——多会话时 `turn_rows` 恒只有 1 条，
+    // `total_turns`/`active_days` 全部失真。
     let mut turn_statement = connection
         .prepare(
             "select coalesce(sum(computed_total_tokens),0), count(*), \
              sum(case when status='error' then 1 else 0 end), coalesce(avg(duration_ms),0), \
-             coalesce(max(duration_ms),0), session_id, started_at from turn_usage \
-             where started_at >= ?1",
+             coalesce(max(duration_ms),0), session_id, min(started_at) from turn_usage \
+             where started_at >= ?1 group by session_id",
         )
         .map_err(|error| ServerError::internal(error.to_string()))?;
     let turn_rows: Vec<(i64, i64, i64, f64, i64, String, i64)> = turn_statement
@@ -936,6 +1090,45 @@ pub(crate) fn handle_usage_stats(
                 row.get(5)?,
                 row.get(6)?,
             ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    // 全窗口的 token/缓存/推理汇总（与 `GROUP BY session_id` 的那条查询分开：
+    // 每条 turn_rows 只带自己会话的 sum，跨会话总量必须再整体求和一次）。
+    let (turn_total_tokens, turn_input, turn_output, turn_reasoning, turn_cache_creation, turn_cache_read, turn_errors): (i64, i64, i64, i64, i64, i64, i64) = connection
+        .prepare(
+            "select coalesce(sum(computed_total_tokens),0), coalesce(sum(input_tokens),0), \
+             coalesce(sum(output_tokens),0), coalesce(sum(reasoning_tokens),0), \
+             coalesce(sum(cache_creation_input_tokens),0), coalesce(sum(cache_read_input_tokens),0), \
+             coalesce(sum(case when status='error' then 1 else 0 end),0) \
+             from turn_usage where started_at >= ?1",
+        )
+        .and_then(|mut statement| {
+            statement.query_row([since], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0, 0));
+    // 按日 token（heatmap 与 peakDayTokens 的真源）。原实现从 model_usage 取，
+    // 普通 turn 下恒为空 → heatmap 的 totalTokens/峰值永远是 0。
+    let mut day_statement = connection
+        .prepare(
+            "select coalesce(sum(computed_total_tokens),0), count(*), \
+             coalesce(sum(tool_call_count),0), strftime('%Y-%m-%d', started_at/1000, 'unixepoch') \
+             from turn_usage where started_at >= ?1 group by 4",
+        )
+        .map_err(|error| ServerError::internal(error.to_string()))?;
+    let day_rows: Vec<(i64, i64, i64, String)> = day_statement
+        .query_map([since], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
@@ -960,28 +1153,45 @@ pub(crate) fn handle_usage_stats(
     let tool_calls: i64 = tool_rows.iter().map(|(_, calls, _, _)| *calls).sum();
     let tool_errors: i64 = tool_rows.iter().map(|(_, _, errors, _)| *errors).sum();
     let _model_requests: i64 = model_rows.iter().map(|(.., count, _)| *count).sum();
-    let model_errors = 0i64;
-    let input_tokens: i64 = model_rows.iter().map(|(_, _, input, ..)| *input).sum();
-    let output_tokens: i64 = model_rows.iter().map(|(_, _, _, output, ..)| *output).sum();
-    // heatmap：按日聚合（model_usage），7/30 天从窗口末尾往前排。
-    let mut by_day: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    for (.., started_at) in &model_rows {
-        let day = day_of(*started_at);
-        let entry = by_day.entry(day).or_insert((0, 0));
-        entry.0 += 0;
-        entry.1 += 0;
-    }
+    // 模型错误取 turn 失败数：`model_usage` 对普通 turn 恒空，拿它算 modelErrors
+    // 永远是 0（§5.9a）。
+    let model_errors = turn_errors;
+    // token 三元组以 turn_usage 为准，`model_usage` 只作补充（goal/compact 路径
+    // 不写 turn_usage 的独立 span 时才需要）。两者都算会重复计数，因此**互斥**：
+    // 有 turn 事实用 turn，没有才退回 model_usage。
+    let (input_tokens, output_tokens) = if turn_total_tokens > 0 || total_turns > 0 {
+        (turn_input, turn_output)
+    } else {
+        (
+            model_rows.iter().map(|(_, _, input, ..)| *input).sum(),
+            model_rows.iter().map(|(_, _, _, output, ..)| *output).sum(),
+        )
+    };
+    let total_tokens = if turn_total_tokens > 0 || total_turns > 0 {
+        turn_total_tokens
+    } else {
+        total_model_tokens
+    };
+    // heatmap：按日聚合（`day_rows` 来自 turn_usage）。原实现走 model_usage，
+    // 普通 turn 下恒空 → totalTokens 与峰值永远 0（§5.9a）。
     let mut turn_by_day: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
-    for (_, _, _, _, _, _, started_at) in &turn_rows {
-        let day = day_of(*started_at);
-        let entry = turn_by_day.entry(day).or_insert((0, 0, 0));
-        entry.1 += 1;
+    for (tokens, turns, tools, day) in &day_rows {
+        let entry = turn_by_day.entry(day.clone()).or_insert((0, 0, 0));
+        entry.0 += *tokens;
+        entry.1 += *turns;
+        entry.2 += *tools;
     }
     let (start_date, end_date) = if params.range == AppUsageRange::All {
         (None, None)
     } else {
         (Some(day_of(since)), Some(day_of(now_ms)))
     };
+    // 峰值要在 heatmap 之前算：cell.level 以窗口内峰值为分母（见 `heat_level`）。
+    let peak_day = turn_by_day
+        .values()
+        .map(|(tokens, _, _)| *tokens)
+        .max()
+        .unwrap_or(0);
     let mut weeks: Vec<AppUsageHeatmapWeek> = Vec::new();
     if let (Some(start), Some(end)) = (&start_date, &end_date) {
         // 简化：按出现过的日期逐日给 cell（协议允许缺失日为 null）。
@@ -1000,10 +1210,10 @@ pub(crate) fn handle_usage_stats(
             }
             buffer.push(Some(AppUsageHeatmapCell {
                 date: day.0.clone(),
-                level: 1,
-                total_tokens: Number::from(0i64),
+                level: heat_level(day.1 .0, peak_day),
+                total_tokens: Number::from(day.1 .0),
                 turn_count: Number::from(day.1 .1),
-                tool_call_count: Number::from(0i64),
+                tool_call_count: Number::from(day.1 .2),
             }));
         }
         if !buffer.is_empty() {
@@ -1014,11 +1224,6 @@ pub(crate) fn handle_usage_stats(
         }
     }
     let days_active = turn_by_day.len() as i64;
-    let peak_day = turn_by_day
-        .values()
-        .map(|(tokens, _, _)| *tokens)
-        .max()
-        .unwrap_or(0);
     let favorite =
         model_rows
             .iter()
@@ -1034,13 +1239,18 @@ pub(crate) fn handle_usage_stats(
             });
     let generated_at = Number::from(now_ms);
     let summary = AppUsageSummary {
-        total_tokens: Number::from(total_model_tokens),
+        total_tokens: Number::from(total_tokens),
         input_tokens: Number::from(input_tokens),
         output_tokens: Number::from(output_tokens),
-        reasoning_tokens: Number::from(0i64),
-        cache_creation_tokens: Number::from(0i64),
-        cache_read_tokens: Number::from(0i64),
-        cache_hit_rate: Number::from(0i64),
+        reasoning_tokens: Number::from(turn_reasoning),
+        cache_creation_tokens: Number::from(turn_cache_creation),
+        cache_read_tokens: Number::from(turn_cache_read),
+        // 命中率 = 缓存读 / (缓存读 + 输入)；两边都为 0 时报 0 而不是除零。
+        cache_hit_rate: Number::from(if turn_cache_read + turn_input > 0 {
+            (turn_cache_read * 1000) / (turn_cache_read + turn_input)
+        } else {
+            0
+        }),
         total_sessions: Number::from(total_sessions),
         total_turns: Number::from(total_turns),
         tool_call_count: Number::from(tool_calls),
@@ -1049,13 +1259,27 @@ pub(crate) fn handle_usage_stats(
         } else {
             0
         }),
-        model_error_rate: Number::from(model_errors),
+        model_error_rate: Number::from(if total_turns > 0 {
+            model_errors * 1000 / total_turns
+        } else {
+            0
+        }),
         avg_time_to_first_token_ms: None,
-        avg_turn_duration_ms: turn_rows
-            .first()
-            .map(|(_, _, _, avg, ..)| Number::from(*avg as i64)),
+        // 跨会话平均时长：按 turn 总数加权（原实现取 `turn_rows.first()`，
+        // 只是某一个会话的平均值，多会话时失真）。
+        avg_turn_duration_ms: if total_turns > 0 {
+            Some(Number::from(
+                turn_rows
+                    .iter()
+                    .map(|(_, count, _, avg, ..)| *avg * (*count as f64))
+                    .sum::<f64>() as i64
+                    / total_turns,
+            ))
+        } else {
+            None
+        },
         active_days: Number::from(days_active),
-        current_streak_days: Number::from(days_active.min(1)),
+        current_streak_days: Number::from(streak_days(&turn_by_day, now_ms, true)),
         longest_session_ms: Number::from(
             turn_rows
                 .iter()
@@ -1063,7 +1287,9 @@ pub(crate) fn handle_usage_stats(
                 .max()
                 .unwrap_or(0),
         ),
-        longest_streak_days: Number::from(days_active.min(1)),
+        // 最长连续天数必须真的算连续区间，不能再用 `days_active.min(1)` 把任何
+        // 多日使用都压成 1（§5.9a）。
+        longest_streak_days: Number::from(streak_days(&turn_by_day, now_ms, false)),
         peak_day_tokens: Number::from(peak_day),
         favorite_model: favorite,
     };
@@ -1303,4 +1529,137 @@ pub(crate) fn handle_workflow_node_result(
         "fault.workflowRun.nodeNotFound",
         Some(serde_json::json!({ "name": "Error" })),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── lastError 投影（§5.9a 缺陷 1）──────────────────────────────────────
+    //
+    // 这三条在旧实现上不可能有意义：`SessionErrorInfo` 当时整个 crates/ 从未
+    // 被构造过，`TurnFailed` 分支写死 `last_error: None`，UI 因此完全静默。
+
+    fn turn_failed_payload(error: agent_protocol::session_event::ProtocolErrorDetail)
+        -> agent_protocol::session_event::TurnFailedPayload
+    {
+        agent_protocol::session_event::TurnFailedPayload {
+            error,
+            turn_phase: "processing_input".to_string(),
+            input_id: None,
+            background_subagent_result_consumed: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn error_detail(
+        error_type: &str,
+        message: &str,
+        code: Option<&str>,
+        retryable: Option<bool>,
+        attribution: Option<Value>,
+    ) -> agent_protocol::session_event::ProtocolErrorDetail {
+        agent_protocol::session_event::ProtocolErrorDetail {
+            error_type: error_type.to_string(),
+            message: message.to_string(),
+            stack: None,
+            code: code.map(str::to_string),
+            detail: None,
+            underlying_error_message: None,
+            underlying_error_detail: None,
+            attribution,
+            retryable,
+            data: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn turn_failed_projects_readable_last_error() {
+        let payload = turn_failed_payload(error_detail(
+            "unknown_error",
+            "模型响应不合契约：缺少 partial_json 字段或为空",
+            Some("invalid_response"),
+            None,
+            Some(serde_json::json!({
+                "source": "provider",
+                "providerId": "new-provider",
+                "statusCode": 502,
+                "retryable": true,
+            })),
+        ));
+        let info = crate::v4_projection::turn_failed_to_session_error(&payload, 1_700_000_000_000);
+
+        // 真实失败文案必须原样带出——UI 直接渲染它。
+        assert_eq!(info.message, "模型响应不合契约：缺少 partial_json 字段或为空");
+        // code 优先取结构化 code，而不是泛化的 type。
+        assert_eq!(info.code, "invalid_response");
+        // provider 归因必须被识别，否则用户看不出是供应商侧问题。
+        assert_eq!(info.source, agent_protocol::v4_snapshot::ErrorSource::Provider);
+        // attribution.retryable=true 时 recovered 结论必须跟着 true。
+        assert!(info.recoverable);
+        assert_eq!(info.at.as_i64(), Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn turn_failed_falls_back_when_fields_missing() {
+        // 非 provider 失败（runtime 侧）且没给 code：必须落 runtime_error，
+        // 而不是把空串塞进 code（schema 要求非空可读值）。
+        let payload = turn_failed_payload(error_detail("runtime_error", "", None, None, None));
+        let info = crate::v4_projection::turn_failed_to_session_error(&payload, 42);
+        assert_eq!(info.code, "runtime_error");
+        assert_eq!(info.message, "session turn failed");
+        assert!(!info.recoverable);
+        assert_eq!(info.source, agent_protocol::v4_snapshot::ErrorSource::Runtime);
+    }
+
+    // ── usage 聚合（§5.9a 缺陷 2/3）────────────────────────────────────────
+
+    #[test]
+    fn heat_level_uses_window_peak_as_denominator() {
+        // 峰值为 0（无数据）→ 全 0，不能出现「有热度但没 token」。
+        assert_eq!(heat_level(0, 0), 0);
+        assert_eq!(heat_level(100, 0), 0);
+        // 相对分档：同样的绝对量在不同峰值下得到不同温度。
+        assert_eq!(heat_level(100, 100), 4);
+        assert_eq!(heat_level(50, 100), 3);
+        assert_eq!(heat_level(25, 100), 2);
+        assert_eq!(heat_level(10, 100), 1);
+        // 小用量用户也能到最高档（旧实现恒为 1，heatmap 没有区分度）。
+        assert_eq!(heat_level(3, 4), 4);
+    }
+
+    #[test]
+    fn current_streak_counts_backwards_from_today() {
+        let mut by_day = BTreeMap::new();
+        by_day.insert("2026-12-16".to_string(), (10, 1, 0));
+        by_day.insert("2026-12-15".to_string(), (10, 1, 0));
+        by_day.insert("2026-12-14".to_string(), (10, 1, 0));
+        // 断档后不应连上。
+        by_day.insert("2026-12-10".to_string(), (10, 1, 0));
+        let now = 1_797_422_400_000; // 2026-12-16T12:00:00Z
+        assert_eq!(streak_days(&by_day, now, true), 3);
+        // 最长连续也是 3（不是 days_active=4）。
+        assert_eq!(streak_days(&by_day, now, false), 3);
+    }
+
+    #[test]
+    fn streak_is_zero_when_last_use_is_stale() {
+        let mut by_day = BTreeMap::new();
+        by_day.insert("2026-12-01".to_string(), (10, 1, 0));
+        by_day.insert("2026-12-02".to_string(), (10, 1, 0));
+        let now = 1_797_422_400_000; // 2026-12-16T12:00:00Z
+        // 早就断档了：当前连续必须是 0（旧实现 `days_active.min(1)` 会报 1）。
+        assert_eq!(streak_days(&by_day, now, true), 0);
+        assert_eq!(streak_days(&by_day, now, false), 2);
+    }
+
+    #[test]
+    fn day_gap_handles_month_and_year_boundaries() {
+        assert_eq!(day_gap_days("2026-12-31", "2027-01-01"), 1);
+        assert_eq!(day_gap_days("2026-02-28", "2026-03-01"), 1); // 2026 非闰年
+        assert_eq!(day_gap_days("2024-02-28", "2024-03-01"), 2); // 2024 闰年
+        assert_eq!(day_gap_days("2026-12-16", "2026-12-16"), 0);
+        assert_eq!(day_gap_days("bad", "2026-12-16"), -1);
+    }
 }

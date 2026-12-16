@@ -436,6 +436,12 @@ pub struct SnapshotStateFacts<'a> {
     pub rows: Vec<ConversationRow>,
     /// 冷会话没有 contextWindow 事实（oracle 暖会话有；登记）。
     pub context_window: Option<ContextWindowUsage>,
+    /// 最近一次失败的投影（`control.lastError`）。`None` = 无失败事实。
+    ///
+    /// 来源两条：live runtime 的 `Live.last_error`（暖会话），或 DB
+    /// `turn_usage.status='error'` 的最后一行（冷会话重开也要能带回原因——
+    /// 否则「重启后错误消失」会让用户以为问题解决了）。口径见 §5.9a。
+    pub last_error: Option<agent_protocol::v4_snapshot::SessionErrorInfo>,
 }
 
 /// 组装完整快照（21 键全量；per-key 的登记差异见契约 §5.9）。
@@ -472,7 +478,7 @@ pub fn build_snapshot(
                 StopTargetKind::Unknown
             },
             active_works: Vec::new(),
-            last_error: None,
+            last_error: facts.last_error,
             api_retry: None,
         },
         availability: SessionActionAvailability {
@@ -989,6 +995,13 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                 ));
             }
             state.turn_rows = None;
+            // 失败必须带出可读原因：UI 的 composerError 只读 `control.lastError`，
+            // 留 None 会让失败完全静默（见 §5.9a）。
+            let last_error = event
+                .payload_as::<agent_protocol::session_event::TurnFailedPayload>()
+                .ok()
+                .flatten()
+                .map(|payload| turn_failed_to_session_error(&payload, at));
             deltas.push(state_updated_delta(StatePatch {
                 control: Some(SessionControl {
                     phase: SessionPhase::Error,
@@ -997,7 +1010,7 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                     stop_state: StopState::Idle,
                     stop_target_kind: StopTargetKind::Unknown,
                     active_works: Vec::new(),
-                    last_error: None,
+                    last_error,
                     api_retry: None,
                 }),
                 ..empty_patch()
@@ -1157,6 +1170,86 @@ fn row_upserted_assistant_complete(row_id: u64) -> ConversationDelta {
         model: None,
         feedback: None,
     }))
+}
+
+/// `turn.failed` → `control.lastError`（2026-12-16 修复；规范见
+/// `docs/specs/agent-c4-contract.md` §5.9a）。
+///
+/// 背景：`TurnFailed` 分支以前发 `phase: "error"` 但 `last_error: None`，而 UI 的
+/// `composerError` 只读 `snapshot.control.lastError`，于是失败后界面零提示、零重试
+/// 按钮——用户只看到自己那条消息悬着。`SessionErrorInfo` 在此之前整个 `crates/`
+/// 从未被构造过。
+///
+/// 字段口径：
+/// - `code`：`error.code` → `error.type` → `"runtime_error"`（与 `emit_turn_failed`
+///   的既有 `runtime_error` 同口径）。
+/// - `message`：`error.message`，空串兜底固定文案（空串会被 UI 渲染成空白提示）。
+/// - `source`：`attribution.source` 或「有 provider 追踪事实」→ `provider`，否则 `runtime`。
+/// - `recoverable`：`error.retryable` 或 `attribution.retryable` 为 true。
+pub fn turn_failed_to_session_error(
+    payload: &agent_protocol::session_event::TurnFailedPayload,
+    at: i64,
+) -> agent_protocol::v4_snapshot::SessionErrorInfo {
+    use agent_protocol::v4_snapshot::{ErrorSource, SessionErrorInfo};
+
+    let error = &payload.error;
+    // attribution 是自由 JSON（`ProtocolErrorDetail.attribution: Option<Value>`），
+    // 按需读两个键，不整包反序列化——provider 侧可能带额外字段。
+    let attribution = error.attribution.as_ref().and_then(Value::as_object);
+    let attribution_source = attribution
+        .and_then(|map| map.get("source"))
+        .and_then(Value::as_str);
+    let attribution_retryable = attribution
+        .and_then(|map| map.get("retryable"))
+        .and_then(Value::as_bool);
+    let has_provider_facts = attribution.is_some_and(|map| {
+        map.get("providerId").is_some()
+            || map.get("modelId").is_some()
+            || map.get("statusCode").is_some()
+            || map.get("providerKind").is_some()
+    });
+    let source = match attribution_source {
+        Some("provider") => ErrorSource::Provider,
+        Some("tool") => ErrorSource::Tool,
+        Some("network") => ErrorSource::Network,
+        _ if has_provider_facts => ErrorSource::Provider,
+        _ => ErrorSource::Runtime,
+    };
+    let code = error
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let trimmed = error.error_type.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("runtime_error")
+        .to_string();
+    let message = {
+        let trimmed = error.message.trim();
+        if trimmed.is_empty() {
+            "session turn failed".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let attribution = error
+        .attribution
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    SessionErrorInfo {
+        code,
+        message,
+        recoverable: error.retryable.unwrap_or(false) || attribution_retryable.unwrap_or(false),
+        at: Number::from(at),
+        source,
+        trace_id: None,
+        detail: error.detail.clone(),
+        underlying_error_message: error.underlying_error_message.clone(),
+        underlying_error_detail: error.underlying_error_detail.clone(),
+        attribution,
+    }
 }
 
 #[cfg(test)]

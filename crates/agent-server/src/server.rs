@@ -428,6 +428,13 @@ fn conversation_snapshot(
         workflow_runs: None,
         rows,
         context_window: None,
+        // 与订阅路径同口径（§5.9a）：暖会话取 runtime 原始文案，冷会话回落 DB。
+        last_error: server
+            .find_runtime(session_id)
+            .and_then(|runtime| runtime.last_error())
+            .or_else(|| {
+                crate::methods::v4_frames::last_turn_error(store.db_path(), session_id)
+            }),
     });
     Some((snapshot, seq))
 }
