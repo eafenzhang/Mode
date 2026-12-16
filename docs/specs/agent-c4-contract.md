@@ -895,6 +895,39 @@ T4 分三个切片落地：
 一次成功 turn 后「使用统计」的累计 Token 数必须等于 `turn_usage` 的
 `sum(computed_total_tokens)`（而非 0）。
 
+### 5.9b 普通 turn 补写 `model_usage`（2026-12-17）
+
+**背景**：`v4/usage/stats` 的 `dailyModelUsage` 与 `models` 两个区块按
+`(日期, model_id)` 聚合，真源只有 `model_usage`（`turn_usage` 没有 `model_id` 列）。
+而 `model_usage` 此前**只由 goal-continuation 与 compact 路径写入**——普通对话的
+turn 从不落这张表。结果：用户聊了几十万 token 之后，「每日 Token 趋势图」与
+「模型用量」仍是空态（真机实测：summary 显示 5730 tokens、两个图表全空）。
+
+**规则**：
+
+- 普通 turn 的每个**已完成模型步**写一行 `model_usage`，`query_source:"turn"`。
+  写入点在 `TurnRecorder::persist_assistant_step`（与 assistant message / tool_usage
+  同一个收口，天然一跳行对一步请求）。
+- 字段口径：
+  - `provider_id`/`model_id`/`mode`/`variant` 取该步的 runtime 配置；
+  - `input_tokens`/`output_tokens`/`reasoning_tokens`/`cache_read_input_tokens` 取
+    该步 `ModelUsage`（不是 turn 聚合值——与 assistant 行的 tokens 同源）；
+  - `assistant_message_id` 指向本步落库的 assistant message（便于反向追溯）；
+  - `turn_id`/`span_id`/`trace_id` 必填，`attempt_index` 恒 0（多步 turn 的
+    retry 维度未观察，登记为差异）。
+- **不写**的情况：取消的 turn 不补写未完成步（`last_step_usage` 为空时跳过）；
+  provider 失败的步没有 `ModelUsage` 事实，也不伪造。
+- 与既有写入路径**互不重叠**：goal 用 `main_turn`/`target_completion_verification`、
+  compact 用 `compact`，新增的 `turn` 只覆盖普通 turn。任何一行 `model_usage`
+  仍只对应一次真实模型请求，不会重复计数。
+
+**已知差异（登记，不伪造）**：`cache_write_tokens` 在本实现恒 0
+（`ModelUsage` 只在部分 provider 上报该字段）；多步 turn 的 `attempt_index`
+不区分重试序号（各步各写一行、均记 0）。
+
+**验收**：一次普通对话后，「每日 Token 趋势图」与「模型用量」必须出现该模型
+当天的数据；`model_usage` 行数与 turn 内的模型步数一致。
+
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 
 oracle 工具声明逐字（`TodoWrite`/`TodoRead`/`ExitPlanMode`）：

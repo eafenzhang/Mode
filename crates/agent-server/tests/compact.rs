@@ -1629,7 +1629,10 @@ async fn long_history_turn_does_not_auto_compact() {
         count_where(
             &fixture.db_path,
             "model_usage",
-            "query_source != 'main_turn'"
+            // 普通 turn 自 2026-12-17 起也写 `query_source:'turn'` 行
+            // （agent-c4-contract §5.9b）。这里断言的是「没有 compact 模型的请求」，
+            // 所以排除普通 turn 与 goal 的行。
+            "query_source NOT IN ('main_turn', 'turn')"
         ),
         0,
         "没有 compact 模型的 usage 行"
@@ -1761,9 +1764,12 @@ async fn compact_while_running_returns_already_running_without_side_effects() {
     );
     assert_eq!(parts_with_type(&fixture.db_path, "compaction").len(), 2);
     assert_eq!(count_rows(&fixture.db_path, "turn_usage"), 2);
-    // 主 turn 与 skipped 都不写 model_usage；只有 compact 请求一行（C1 未持久化主 turn
-    // 的 model_usage，登记在 C1 契约）。
-    assert_eq!(count_rows(&fixture.db_path, "model_usage"), 1);
+    // 只有 compact 请求写 `query_source:'compact'` 行。主 turn 自 2026-12-17 起也会
+    // 写 `turn` 行（§5.9b），所以按 query_source 过滤而不是数全表。
+    assert_eq!(
+        count_where(&fixture.db_path, "model_usage", "query_source = 'compact'"),
+        1
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,7 +1980,7 @@ async fn queued_second_compact_is_accepted_then_skipped() {
         "skipped 不写 turn_usage 行（夹具未录该行）"
     );
     assert_eq!(
-        count_rows(&fixture.db_path, "model_usage"),
+        count_where(&fixture.db_path, "model_usage", "query_source = 'compact'"),
         1,
         "只有成功 compact 的 model_usage；skipped 不发起模型请求"
     );

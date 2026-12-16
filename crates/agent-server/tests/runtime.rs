@@ -794,6 +794,137 @@ async fn text_and_tool_turns_persist_messages_parts_and_usage() {
     settle().await;
 }
 
+/// 普通 turn 必须写 `model_usage`（`agent-c4-contract.md` §5.9b）。
+///
+/// 背景：`v4/usage/stats` 的 `dailyModelUsage` 与 `models` 按 `(日期, model_id)`
+/// 聚合，而 `turn_usage` 没有 `model_id` 列。这张表此前只由 goal / compact 写入，
+/// 普通对话从不落行——真机上表现为「累计 5730 tokens 但模型用量/趋势图全空」。
+///
+/// 断言口径：一步一请求一行，`query_source:"turn"`，tokens 与 turn_usage 同源
+/// （ScriptedProvider 的文本步固定 10/12），`assistant_message_id` 能反向指到落库
+/// 的 assistant 行。
+#[tokio::test]
+async fn each_model_step_writes_one_model_usage_row() {
+    let fixture = fixture("model-usage");
+    let file_path = fixture.cwd.join("hello.txt");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptStep::Text("first turn answer".to_string()),
+        ScriptStep::ToolCalls(vec![ScriptToolCall {
+            name: "Read".to_string(),
+            input: json!({ "file_path": file_path.to_string_lossy() }),
+        }]),
+        ScriptStep::Text("second turn answer".to_string()),
+    ]));
+    let runtime = spawn_runtime(&fixture, provider);
+    let (_replay, mut receiver) = runtime.subscribe(None);
+
+    runtime
+        .submit(SessionInput::text("first prompt"))
+        .expect("提交 1");
+    drain_until_terminal(&mut receiver).await;
+    // 文本 turn = 1 个模型步 → 1 行。
+    assert_eq!(
+        count_rows(&fixture.db_path, "model_usage"),
+        1,
+        "一个文本步必须写一行 model_usage"
+    );
+
+    runtime
+        .submit(SessionInput::text("Read hello.txt and summarize"))
+        .expect("提交 2");
+    drain_until_terminal(&mut receiver).await;
+    // 工具 turn = 「决策步（tool calls）+ 收尾步（文本）」= 2 个模型步 → 追加 2 行。
+    assert_eq!(
+        count_rows(&fixture.db_path, "model_usage"),
+        3,
+        "工具 turn 的两个模型步各写一行"
+    );
+
+    let connection = raw_connection(&fixture.db_path);
+    let rows: Vec<(String, String, String, i64, i64, Option<String>)> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT query_source, provider_id, model_id, input_tokens, output_tokens, \
+                        assistant_message_id FROM model_usage ORDER BY rowid",
+            )
+            .expect("prepare");
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("收集")
+    };
+    assert_eq!(rows.len(), 3);
+    // 每步一行的**核心**断言是「行数与步数一致、字段口径正确」；行顺序依赖
+    // runtime 内部的步边界，不在本测试的契约面（tool 决策步与收尾步谁先落库
+    // 属于实现细节，且 started_at 同毫秒时无法排序）。因此按多重集比对 tokens。
+    for (query_source, provider_id, model_id, _input, _output, message_id) in &rows {
+        // goal/compact 用的是 main_turn/compact，普通 turn 必须是独立的 turn。
+        assert_eq!(query_source, "turn");
+        assert_eq!(provider_id, "fixture-provider");
+        assert_eq!(model_id, "fixture-model");
+        assert!(
+            message_id.as_deref().is_some_and(|id| !id.is_empty()),
+            "每行必须能反向指到 assistant message"
+        );
+    }
+    // tokens 必须是「每步自己的用量」而不是 turn 聚合值：
+    // 文本步 10/12、工具决策步 10/20（`ScriptedProvider` 各类步的固定值）。
+    // 注意与 turn 聚合值的差别：工具 turn 的 `turn_usage` 是 20/32（两步行合计），
+    // 而两行 `model_usage` 分别是 10/20 与 10/12——这正是「每行对应一次请求」的证据。
+    let mut token_pairs: Vec<(i64, i64)> = rows.iter().map(|row| (row.3, row.4)).collect();
+    token_pairs.sort_unstable();
+    assert_eq!(
+        token_pairs,
+        vec![(10, 12), (10, 12), (10, 20)],
+        "三个模型步各带自己的用量（不是 turn 聚合值）"
+    );
+
+    // `assistant_message_id` 必须真的存在于 message 表（不是悬空引用）。
+    let dangling: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM model_usage \
+             WHERE assistant_message_id IS NOT NULL \
+               AND assistant_message_id NOT IN (SELECT id FROM message)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("悬空引用检查");
+    assert_eq!(dangling, 0, "model_usage 的 assistant_message_id 不能悬空");
+
+    // 与 turn_usage 的 token 口径必须一致（同一批模型请求）。
+    let model_total: i64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(computed_total_tokens), 0) FROM model_usage",
+            [],
+            |row| row.get(0),
+        )
+        .expect("model_usage 合计");
+    let turn_total: i64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(computed_total_tokens), 0) FROM turn_usage",
+            [],
+            |row| row.get(0),
+        )
+        .expect("turn_usage 合计");
+    assert_eq!(
+        model_total, turn_total,
+        "model_usage 与 turn_usage 的 token 合计必须一致"
+    );
+
+    drop(runtime);
+    settle().await;
+}
+
 // ---------------------------------------------------------------------------
 // 4. provider 失败：turn.failed 恰好一次；无半成品行；已提交的行保留
 // ---------------------------------------------------------------------------

@@ -5825,10 +5825,10 @@ impl TurnRecorder {
     /// `tokens` 取该步骤对应的**模型请求** usage（`last_step_usage`）。缺失时（没有
     /// 观察到的请求用量）不写 tokens，而不是拿 turn 聚合值硬拆。
     fn persist_assistant_step(&mut self, step: AssistantStep, finish: &str) {
-        let tokens = self
-            .last_step_usage
-            .take()
-            .map(|usage| tokens_value_from_usage(&usage));
+        // 本步用量要两处消费：assistant 行的 tokens，以及 `model_usage` 行
+        // （§5.9b）。先 clone 再 take，避免其中一处拿不到事实。
+        let step_usage = self.last_step_usage.clone();
+        let tokens = step_usage.as_ref().map(tokens_value_from_usage);
         let now = now_ms();
         let message_id = fresh_id("msg");
         let sequence = self.take_sequence();
@@ -5934,7 +5934,19 @@ impl TurnRecorder {
             self.record_store_failure(error);
             return;
         }
-        self.last_message_id = Some(message_id);
+        self.last_message_id = Some(message_id.clone());
+
+        // 普通 turn 的 `model_usage` 行（§5.9b）：`v4/usage/stats` 的
+        // `dailyModelUsage` / `models` 只按 `(日期, model_id)` 聚合，而 `turn_usage`
+        // 没有 `model_id` 列——不写这张表，用户聊多少 token「模型用量」都是空的。
+        //
+        // 只在**有本步用量事实**时写：取消/失败步没有 `ModelUsage`，不伪造零行。
+        // 与 goal（`main_turn`）/compact（`compact`）互不重叠，一行仍对应一次请求。
+        if let Some(usage) = &step_usage {
+            self.record_step_model_usage(usage, &config, step.started_at, now, &message_id);
+        }
+        // assistant 行消费完本步用量后清空，避免下一步误用上一请求的数字。
+        self.last_step_usage = None;
 
         for call in &step.tools {
             let (status, error_message) = match &call.outcome {
@@ -5962,6 +5974,54 @@ impl TurnRecorder {
             if let Err(error) = self.store.record_tool_usage(record) {
                 self.record_store_failure(error);
             }
+        }
+    }
+
+    /// 普通 turn 一个已完成模型步的 `model_usage` 行（§5.9b）。
+    ///
+    /// 与 [`record_goal_model_usage`] 的区别只在 `query_source`（`turn`）与
+    /// `id` 前缀；字段口径一致，便于 `v4/usage/stats` 用同一条查询聚合。
+    fn record_step_model_usage(
+        &mut self,
+        usage: &agent_core::provider::ModelUsage,
+        config: &RuntimeConfig,
+        started_at: i64,
+        completed_at: i64,
+        assistant_message_id: &str,
+    ) {
+        let total = usage.input_tokens + usage.output_tokens;
+        let record = ModelUsageRecord {
+            id: fresh_id("usage_model_turn"),
+            session_id: self.session_id.clone(),
+            logical_request_id: fresh_id("req"),
+            provider_id: config.provider_id.clone(),
+            model_id: config.model_id.clone(),
+            query_source: "turn".to_string(),
+            started_at: started_at.max(1),
+            status: "completed".to_string(),
+            agent: Some("mode-agent".to_string()),
+            assistant_message_id: Some(assistant_message_id.to_string()),
+            attempt_index: 0,
+            cache_creation_input_tokens: usage.cache_write_tokens as i64,
+            cache_read_input_tokens: usage.cache_read_tokens as i64,
+            cancelled_by_user: false,
+            completed_at: Some(completed_at),
+            computed_total_tokens: total as i64,
+            duration_ms: Some((completed_at - started_at.max(1)).max(0)),
+            finish_reason: Some("stop".to_string()),
+            input_tokens: usage.input_tokens as i64,
+            mode: Some(config.mode.clone()),
+            output_tokens: usage.output_tokens as i64,
+            provider_total_tokens: Some(total as i64),
+            reasoning_tokens: usage.reasoning_tokens as i64,
+            span_id: Some(uuid::Uuid::new_v4().to_string()),
+            trace_id: Some(uuid::Uuid::new_v4().to_string()),
+            turn_id: self.turn_id.clone(),
+            variant: config.thought_level.clone(),
+            ..ModelUsageRecord::default()
+        };
+        if let Err(error) = self.store.record_model_usage(record) {
+            self.record_store_failure(error);
         }
     }
 

@@ -1041,15 +1041,16 @@ pub(crate) fn handle_usage_stats(
     } else {
         now_ms - range_days * 86_400_000
     };
-    // model_usage 聚合（只覆盖 goal / compact 路径；普通 turn 不写这张表）。
+    // model_usage 聚合（按模型，跨天合计）。按天的分解走下面的 `daily_model_rows`
+    // ——两者是不同的问题，不能拿 `min(started_at)` 冒充日期。
     let mut model_statement = connection
         .prepare(
             "select model_id, coalesce(sum(computed_total_tokens),0), coalesce(sum(input_tokens),0), \
-             coalesce(sum(output_tokens),0), count(*), min(started_at) from model_usage \
+             coalesce(sum(output_tokens),0), count(*) from model_usage \
              where started_at >= ?1 group by model_id",
         )
         .map_err(|error| ServerError::internal(error.to_string()))?;
-    let model_rows: Vec<(Option<String>, i64, i64, i64, i64, i64)> = model_statement
+    let model_rows: Vec<(Option<String>, i64, i64, i64, i64)> = model_statement
         .query_map([since], |row| {
             Ok((
                 row.get(0)?,
@@ -1057,12 +1058,27 @@ pub(crate) fn handle_usage_stats(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
-                row.get(5)?,
             ))
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
     let total_model_tokens: i64 = model_rows.iter().map(|(_, tokens, ..)| *tokens).sum();
+    // 按「天 + 模型」的真实分解（`dailyModelUsage` 的数据源）。
+    //
+    // 原实现直接拿 `model_rows` 的 `min(started_at)` 当日期——那是「该模型最早一次
+    // 请求发生在哪天」，不是「这些 token 发生在哪天」。一个模型跨多天使用时，
+    // 趋势图只会有 1 个点且日期是错的（§5.9a 的遗留）。
+    let mut daily_model_statement = connection
+        .prepare(
+            "select strftime('%Y-%m-%d', started_at/1000, 'unixepoch'), model_id, \
+             coalesce(sum(computed_total_tokens),0) from model_usage \
+             where started_at >= ?1 group by 1, model_id order by 1, model_id",
+        )
+        .map_err(|error| ServerError::internal(error.to_string()))?;
+    let daily_model_rows: Vec<(String, Option<String>, i64)> = daily_model_statement
+        .query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
     // turn_usage 是**普通 turn** 的用量真源（每个 turn 恒有一行；`model_usage`
     // 只有 goal/compact 路径写）。2026-12-16 修的缺陷：summary 只读 model_usage，
     // 于是用真实 provider 跑完一次普通对话后「累计 Token 数」仍是 0（实测 2385 → 0）。
@@ -1308,22 +1324,25 @@ pub(crate) fn handle_usage_stats(
             max_tokens: Number::from(peak_day),
             weeks,
         },
-        daily_model_usage: model_rows
-            .iter()
-            .map(
-                |(model_id, tokens, .., started_at)| AppUsageDailyModelUsage {
-                    date: day_of(*started_at),
-                    models: vec![AppUsageDailyModelItem {
-                        model_id: model_id.clone(),
-                        total_tokens: Number::from(*tokens),
-                    }],
-                },
-            )
-            .collect(),
+        // 按天分组：同一天多个模型合并成一个 `dailyModelUsage` 项（协议形状就是
+        // 「date + models[]」），不同天各一项。
+        daily_model_usage: {
+            let mut by_day: BTreeMap<String, Vec<AppUsageDailyModelItem>> = BTreeMap::new();
+            for (day, model_id, tokens) in &daily_model_rows {
+                by_day.entry(day.clone()).or_default().push(AppUsageDailyModelItem {
+                    model_id: model_id.clone(),
+                    total_tokens: Number::from(*tokens),
+                });
+            }
+            by_day
+                .into_iter()
+                .map(|(date, models)| AppUsageDailyModelUsage { date, models })
+                .collect()
+        },
         models: model_rows
             .iter()
             .map(
-                |(model_id, tokens, input, output, count, _)| AppUsageModelUsage {
+                |(model_id, tokens, input, output, count)| AppUsageModelUsage {
                     model_id: model_id.clone(),
                     total_tokens: Number::from(*tokens),
                     input_tokens: Number::from(*input),
