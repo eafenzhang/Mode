@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { GitChangeSourceId, WorkspacePurpose } from "@mode/shared";
+import { DesktopCommandIds } from "@mode/shared";
 import { useModeStore } from "@/store/StoreProvider.js";
 import { getVisibleTaskMetas, useModeSessionStore } from "@/store/modeSessionStore.js";
 import { useTaskQueryCacheStore } from "@/store/taskQueryCacheStore.js";
@@ -965,7 +966,17 @@ export function App({
       // 完全不响应；动作与命令面板/侧栏按钮复用同一入口，行为不会漂移。
       newTask: () => runVisibleWorkspaceCommand(() => handleCreateTaskIfWritable()),
       openWorkspace: () => runVisibleWorkspaceCommand(onOpenWorkspace),
-      closeActiveContext: null,
+      // `Ctrl+W` 与 Electron 线语义保持一致（见 Root 的 `onCloseActiveContextRequest`）：
+      // 先让 workspace 层关掉 side pane 的 active tab，没有可关的 tab 才回落成关窗口。
+      // Tauri 壳既没有原生菜单、也不发那个平台事件，所以在应用内分发器里复现同一条链。
+      closeActiveContext: () => {
+        const event = new Event(CLOSE_ACTIVE_CONTEXT_REQUEST_EVENT, { cancelable: true });
+        window.dispatchEvent(event);
+        if (event.defaultPrevented) {
+          return;
+        }
+        void platform.executeDesktopCommand?.(DesktopCommandIds.CloseWindow);
+      },
     },
     {
       // Tauri 线没有原生菜单（`apps/desktop-tauri` 里没有任何 menu 构建代码），
