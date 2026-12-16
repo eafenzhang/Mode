@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 #
-# 推送前门禁（P1）：把「CI 只在 push main 后才跑」的问题前移到本地。
+# 推送前门禁：把「CI 只在 push main 后才跑」的问题前移到本地。
 #
 # 为什么需要：`release.yml` 只在 `push: main` 与 `workflow_dispatch` 触发，
 # 且 tag 在验证之前就推了 —— 合并前没有任何检查会拦住回归。
@@ -10,13 +10,21 @@
 #   HUSKY=0 git push
 # 或 SKIP_PRE_PUSH=1 git push
 #
-# 注意：`pnpm verify:pre-push` 里还包含 sqlite/agent 覆盖/knip，全部执行在
-# 冷缓存下约几分钟；这里只跑三项最常见的回归源，完整套件交给 CI。
+# **找不到 pnpm 时不阻断**：钩子会在多种非交互环境里执行（GUI git 客户端、
+# IDE、容器、CI 的 git 操作），那里 PATH 往往不含全局 pnpm。此时打印提示并放行——
+# 门禁的价值是「在开发者正常推送时挡住回归」，不是「让推送在环境差异下失败」。
+# 真正的硬门禁是 CI 的 pr-gate，本地这层只是提前反馈。
 
 set -e
 
 if [ "${SKIP_PRE_PUSH:-0}" = "1" ]; then
   echo "husky: pre-push skipped (SKIP_PRE_PUSH=1)"
+  exit 0
+fi
+
+if ! command -v pnpm >/dev/null 2>&1; then
+  echo "husky: pnpm 不在 PATH，跳过本地检查（CI 的 pr-gate 仍会执行）"
+  echo "husky: 如需本地执行，请把 pnpm 加入 PATH 后重试"
   exit 0
 fi
 
