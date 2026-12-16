@@ -136,8 +136,7 @@ jobs:
         # 类似 `needless_bool` 的规则差异。
         run: |
           set -euo pipefail
-          cargo clippy --locked -p mode-protocol-client -p project-memory \\
-            --all-targets -- -D warnings
+          cargo clippy --locked -p mode-protocol-client -p project-memory --all-targets -- -D warnings
 
   # 平台相关测试：`@mode/cua` 与 `@mode/tui` 的绝大部分用例带 `skip: !isWin32`。
   #
