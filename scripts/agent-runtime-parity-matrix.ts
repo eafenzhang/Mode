@@ -91,6 +91,9 @@ const RULES: readonly ClassificationRule[] = [
     reason: "凭据 / 通道注册 / CUA 根 / 设置归一化",
     files: new Set([
       "credential-service.test.ts",
+      // 凭据静态加密（AES-256-GCM）的往返/篡改/错误码：同属「凭据」域，
+      // 不是 stdio 运行时事件面，因此 not-applicable。
+      "credential-cipher.test.ts",
       "wecom-registration.test.ts",
       "weixin-provider-self-id.test.ts",
       "windowsCuaDevRootContract.test.ts",
