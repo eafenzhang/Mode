@@ -96,6 +96,11 @@ jobs:
         # 这里只跑单文件 <35s 的六个：工具面、协议形状、隔离、驱动这几条最易回归的契约。
         # `fixtures`（全量回放 >120s）与三个 `*-replay`（20–70s）留给 release 的完整套件，
         # 避免 PR 反馈被单个文件拖到数分钟。
+        #
+        # `ORACLE_STARTUP_TIMEOUT_MS`：oracle 用 tsx 现场加载整个 CLI 源码树，CI 全新
+        # 检出首次编译 >60s（本地有缓存约 3–8s），四条用例曾全部卡在默认 60s 超时。
+        env:
+          ORACLE_STARTUP_TIMEOUT_MS: "180000"
         run: |
           set -euo pipefail
           pnpm exec tsx --test \
@@ -161,10 +166,15 @@ jobs:
         # 直接崩（`getConsoleProcessList` 拿不到控制台），每条用例 15s 超时。
         # 本地有桌面会话时同一套用例 2.4s 通过 —— 这是**环境限制**而非代码缺陷。
         # PTY 用例保留在本地与 release 的手工验收清单里（见 RELEASE.md）。
-        working-directory: apps/mode-cli/packages/tui
-        shell: bash
+        #
+        # 必须先 build 工作区依赖：`@mode/tui` 从 `@mode/contracts/dist` 导入，
+        # 全新检出没有 dist，直接 `tsx --test` 会 ERR_MODULE_NOT_FOUND。
+        # `pnpm --filter` 会带上依赖图，但它的 `test` 脚本固定跑 `test/*.test.mts`
+        # 全量，所以这里显式 build 后自己选文件。
         run: |
           set -euo pipefail
+          pnpm --filter @mode/tui... build
+          cd apps/mode-cli/packages/tui
           files=$(ls test/*.test.mts | grep -v 'tui-pty.test.mts' | tr '\n' ' ')
           node ../../../../node_modules/tsx/dist/cli.mjs --test $files
 

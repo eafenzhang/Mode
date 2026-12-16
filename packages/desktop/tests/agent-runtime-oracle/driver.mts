@@ -158,7 +158,15 @@ const RUNTIME_PREFERENCES_RESULT = {
 } as const;
 
 const REQUEST_TIMEOUT_MS = 60_000;
-const STARTUP_TIMEOUT_MS = 60_000;
+/**
+ * 启动预算：oracle 要拉 `tsx` 加载整个 CLI 源码树。
+ *
+ * 本地有 tsx 磁盘缓存时约 3–8s；**CI 全新检出首次编译要 60s 以上** ——
+ * 实测在 GitHub Actions 的 ubuntu runner 上四条用例全部卡在 60s 超时。
+ * 因此允许 `ORACLE_STARTUP_TIMEOUT_MS` 覆盖，CI 给更宽预算；
+ * 本地保持 60s，真正启动不起来时仍然算失败。
+ */
+const STARTUP_TIMEOUT_MS = Number(process.env.ORACLE_STARTUP_TIMEOUT_MS ?? "") || 60_000;
 
 /**
  * 数据根不能落在用户真实数据根上——对拍最贵的错误就是污染生产数据（spec §1.4）。
