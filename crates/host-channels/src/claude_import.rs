@@ -618,15 +618,32 @@ mod tests {
             &[user_line("D:/work/app", "match", "2026-01-01T00:00:00Z")],
         );
 
+        // 大小写不敏感只对 Windows 成立：`normalize_path_for_comparison` 在
+        // 非 Windows 上刻意**不**小写化（那是 POSIX 语义，`/a` 与 `/A` 是两条路径）。
+        // 同时注意 `std::path::absolute` 在 Linux 上会把 `D:/work/app` 当**相对**路径
+        // 解析（Linux 不认盘符），所以这条断言不能用 Windows 绝对路径做样例。
+        #[cfg(windows)]
         assert_eq!(
             normalize_path_for_comparison("d:/work/app/"),
             normalize_path_for_comparison("D:/work/app"),
-            "normalize mismatch"
+            "Windows 上大小写与尾分隔符都应归一"
         );
+        // 尾分隔符的归一在所有平台都成立。
+        assert_eq!(
+            normalize_path_for_comparison("app/"),
+            normalize_path_for_comparison("app"),
+            "尾部分隔符必须去掉"
+        );
+        // `scan` 的 workspace 匹配同样按平台语义走：Windows 下 `d:/` 与 `D:/` 等价，
+        // 其它平台必须用完全一致的字符串才能命中同一条记录。
+        #[cfg(windows)]
+        let workspace = "d:/work/app/";
+        #[cfg(not(windows))]
+        let workspace = "D:/work/app";
         let candidates = scan(
             &dir.0,
             ScanParams {
-                workspace_path: Some("d:/work/app/".to_string()),
+                workspace_path: Some(workspace.to_string()),
                 ..default_params()
             },
         );
