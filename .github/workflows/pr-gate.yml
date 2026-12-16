@@ -126,7 +126,18 @@ jobs:
         run: cargo test --locked -p agent-server -p mode-tauri
 
       - name: Rust clippy
-        run: cargo clippy --locked -p host-channels -p agent-server -p mode-protocol-client --all-targets -- -D warnings
+        # 只对能在 ubuntu 上完整编译的 crate 跑。`host-channels` 的依赖链会拉进
+        # `mode-tauri` → `glib-sys`/`gtk`（Linux 需要系统 GTK 开发包，runner 没有），
+        # 于是 `-D warnings` 之前就先构建失败。这类 crate 的 clippy 放到
+        # windows-platform job（那里有 Tauri 需要的头文件）。
+        #
+        # `project-memory` 显式列出：它是 `host-channels` 的传递依赖，单独检查能
+        # 在 ubuntu 的**新版 clippy**（1.100，本地 Windows 是旧版）下暴露
+        # 类似 `needless_bool` 的规则差异。
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p mode-protocol-client -p project-memory \\
+            --all-targets -- -D warnings
 
   # 平台相关测试：`@mode/cua` 与 `@mode/tui` 的绝大部分用例带 `skip: !isWin32`。
   #

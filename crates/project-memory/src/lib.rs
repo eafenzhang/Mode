@@ -384,15 +384,13 @@ fn same_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if left.dev() != right.dev()
-            || left.ino() != right.ino()
-            || left.size() != right.size()
-            || left.mtime_nsec() != right.mtime_nsec()
-            || left.ctime_nsec() != right.ctime_nsec()
-        {
-            return false;
-        }
-        true
+        // 直接返回合取式。此前写成「if 不一致 { return false } true」，
+        // 新版 clippy 的 `needless_bool`（被 `-D warnings` 提升为错误）会判失败。
+        left.dev() == right.dev()
+            && left.ino() == right.ino()
+            && left.size() == right.size()
+            && left.mtime_nsec() == right.mtime_nsec()
+            && left.ctime_nsec() == right.ctime_nsec()
     }
     #[cfg(not(unix))]
     {
