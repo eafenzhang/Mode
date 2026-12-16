@@ -116,6 +116,23 @@ scheduler 轮询(20s) ─ claimDue / claimManualRuns ────┤
 
 ## 已知缺口
 
+- **管理面（列表/创建/启停/运行历史/删除）在桌面端不可用（2026-12-17 实测）。**
+  `mode-agent` 频道默认由 Rust 接管（`apps/desktop-tauri/src-tauri/src/inprocess.rs`
+  的 `default_owned_channels()` 含 `MODE_AGENT_CHANNEL`），而
+  `crates/host-channels/src/mode_agent.rs` 没实现 `listAllAutomations` /
+  `createAutomation` / `setAutomationEnabled` / `runAutomationNow` /
+  `listAutomationRuns` / `deleteAutomationRun` 等 10 个方法，一律走
+  `unsupported(other)`。Node 侧的完整实现（`AutomationService`，基于文件 + DB）
+  只在频道未被接管时才被调用。
+
+  UI 侧的最低要求：**列表加载失败必须显示错误，不能显示「还没有定时任务」。**
+  页面原先只把失败写进 `automationManagementStore.error` 而没有任何渲染点，
+  用户看到空列表会以为确实没有任务（真机实测：模板区同时显示「无可用模板」）。
+  创建/启停等操作的失败已有 toast（`automations.error.*`），维持不变。
+
+  修复方向（未做）：把 10 个方法迁到 Rust，或让 `mode-agent` 对 automation
+  相关方法转发给 Node。
+
 - 闲时任务（off-peak）派发链同样随 Electron 线删除；本 spec 不恢复。off-peak 是
   政策下线功能（官方服务断连），执行侧不再重建，Node 侧服务随 LT-16.6 删除。
 - keep-awake（运行会话时阻止系统休眠）已在 Tauri 线补齐（`apps/desktop-tauri/src-tauri/src/power.rs`）。

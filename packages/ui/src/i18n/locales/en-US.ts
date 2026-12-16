@@ -6069,6 +6069,9 @@ const enUS: Record<string, string> = {
   "automations.error.delete": "Could not delete the task. Try again.",
   "automations.error.targetNotFound":
     "This scheduled task was not found. It may have been deleted.",
+  "automations.error.load": "Could not load scheduled tasks: {error}",
+  "automations.error.loadHint":
+    "The list may be incomplete. Check logs or try again later.",
   "automations.edit.newTask": "New task",
   "automations.edit.createSubtitle":
     "Configure when this task runs, what it does, and how it works.",

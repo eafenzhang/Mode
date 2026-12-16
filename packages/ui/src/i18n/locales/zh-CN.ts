@@ -5783,6 +5783,8 @@ const zhCN: Record<string, string> = {
   "automations.error.restart": "重新启动失败，请重试",
   "automations.error.delete": "删除失败，请重试",
   "automations.error.targetNotFound": "未找到该定时任务，可能已被删除",
+  "automations.error.load": "读取定时任务失败：{error}",
+  "automations.error.loadHint": "列表可能不完整。检查日志或稍后重试。",
   "automations.edit.newTask": "新建任务",
   "automations.edit.createSubtitle": "配置任务的执行时间、指令和运行方式。",
   "automations.edit.editSubtitle": "调整此任务的执行时间、指令和运行方式。",

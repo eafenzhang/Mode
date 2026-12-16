@@ -525,6 +525,11 @@ export function AutomationsSection({
   const automations = useAutomationManagementStore((state) => state.automations);
   const automationCreateLimitReached = automations.length >= AUTOMATION_CREATE_LIMIT;
   const loading = useAutomationManagementStore((state) => state.loading);
+  // 列表加载失败必须让用户看见：`error` 原先只写进 store 没有渲染点，空列表
+  // 会被当成「确实没有任务」（真机实测：桌面端 automation 管理面未迁移到 Rust，
+  // 失败后页面显示「还没有定时任务」+「无可用模板」）。见
+  // docs/specs/automation-runtime.md「已知缺口」。
+  const loadError = useAutomationManagementStore((state) => state.error);
   const operationId = useAutomationManagementStore((state) => state.operationId);
   const runsCache = useAutomationManagementStore((state) => state.runsCache);
   const initialize = useAutomationManagementStore((state) => state.initialize);
@@ -1560,8 +1565,22 @@ export function AutomationsSection({
               ) : null}
 
               {/* Task created：当前项目已创建的真实定时任务(全部)。点整张卡片进编辑。
-                 闲时任务 tab 下整个定时任务区（卡片/空状态/通过对话创建）都不渲染。 */}
-              {tab === "idle" ? null : automations.length > 0 ? (
+                 闲时任务 tab 下整个定时任务区（卡片/空状态/通过对话创建）都不渲染。
+                 列表读取失败时**不能**显示「还没有定时任务」：那会让用户以为任务真没了。 */}
+              {tab === "idle" ? null : loadError && automations.length === 0 ? (
+                <div
+                  data-automations-load-error
+                  role="alert"
+                  className="flex w-full flex-col gap-1 rounded-2xl border border-card-border bg-background px-4 py-5"
+                >
+                  <p className="text-ui-base font-medium leading-5 text-foreground">
+                    {intl.formatMessage({ id: "automations.error.load" }, { error: loadError })}
+                  </p>
+                  <p className="text-ui-sm leading-5 text-foreground-subtle">
+                    {intl.formatMessage({ id: "automations.error.loadHint" })}
+                  </p>
+                </div>
+              ) : automations.length > 0 ? (
                 <section className="flex w-full flex-col gap-4">
                   <div className="flex items-center justify-between">
                     <h2 className="text-ui-base font-medium leading-5 text-foreground-subtle">
