@@ -12,11 +12,13 @@ import { RemoteError } from "../domain/errors.js";
 import { HELLO_TIMEOUT_MS } from "../domain/limits.js";
 import { ConnectionRuntime } from "./connectionRuntime.js";
 import { toControlUrl } from "./controlUrl.js";
-import { DirectAttachments, tryOpenDirectSocket } from "./directAttachments.js";
+import { DirectAttachments } from "./directAttachments.js";
 import { applyTransportSelection, markDirectPending } from "./transportSelection.js";
 import { dispatchControlFrame } from "./controlFrameHandlers.js";
 import { AcceptedWaiters, FrameWaiters } from "./linkWaiters.js";
 import { P2PNegotiation } from "./p2pNegotiation.js";
+import { createPathDiagnosticsReporter } from "./pathReporter.js";
+import { selectClientDataPlane } from "./clientDataPlane.js";
 import type { ControlLinkOptions, RemoteConnection, RemoteSocket } from "./controlTypes.js";
 
 // capability 只声明本端确实能承载的传输；LAN direct 仍以 Host 上报地址为前提。
@@ -55,10 +57,21 @@ export class ControlLink {
       this.p2p = new P2PNegotiation({
         adapter: options.p2p.adapter,
         ...(options.p2p.timeoutMs !== undefined ? { timeoutMs: options.p2p.timeoutMs } : {}),
+        ...(options.p2p.sendTimeoutMs !== undefined
+          ? { sendTimeoutMs: options.p2p.sendTimeoutMs }
+          : {}),
         send: (frame) => this.sendFrame(frame),
         waitForFrame: (predicate, timeoutMs) => this.waiters.wait(predicate, timeoutMs),
         onError: (error) => this.options.onError?.(error),
         onChannelReady: (connectionId) => this.maybeAttachP2P(connectionId),
+        onPathDiagnostics: createPathDiagnosticsReporter({
+          writeToSession: (connectionId, diagnostics) => {
+            const active = this.runtime.sessions.get(connectionId);
+            if (active) active.pathDiagnostics = diagnostics;
+          },
+          notify: (connectionId, diagnostics) =>
+            this.options.onPathDiagnostics?.(connectionId, diagnostics),
+        }),
       });
     }
   }
@@ -139,31 +152,22 @@ export class ControlLink {
     await this.ensurePeer(peer);
     if (!accepted.relay) throw new RemoteError("relay_required", "连接缺少 Relay 分配");
     const connectionId = accepted.connectionId;
-    const directSocket = await tryOpenDirectSocket({
-      direct: accepted.direct,
-      connectionId,
-      ...(this.options.openDirectSocket ? { open: this.options.openDirectSocket } : {}),
+    const selection = await selectClientDataPlane({
+      accepted,
+      p2p: this.p2p,
+      ...(this.options.openDirectSocket ? { openDirectSocket: this.options.openDirectSocket } : {}),
       ...(this.options.onError ? { onError: this.options.onError } : {}),
     });
-    let p2pSocket: RemoteSocket | undefined;
-    if (!directSocket && this.p2p && accepted.p2pPreferred) {
-      p2pSocket = await this.p2p.negotiateAsInitiator(connectionId, accepted.iceServers ?? []);
-    }
     const session = this.runtime.create("client", peer, connectionId);
     const active = this.runtime.sessions.get(connectionId)!;
     this.sendFrame({
       type: "transport.selected",
-      payload: {
-        connectionId,
-        transport: directSocket ? "lan" : p2pSocket ? "p2p" : "relay",
-      },
+      payload: { connectionId, transport: selection.transport },
     });
-    this.options.onTransport?.(directSocket ? "lan" : p2pSocket ? "p2p" : "relay");
+    this.options.onTransport?.(selection.transport);
     session.start();
-    if (directSocket) {
-      this.runtime.attachDirect(active, directSocket);
-    } else if (p2pSocket) {
-      this.runtime.attachDirect(active, p2pSocket);
+    if (selection.socket) {
+      this.runtime.attachDirect(active, selection.socket);
     } else {
       await this.runtime.attachRelay(
         active,
@@ -234,6 +238,8 @@ export class ControlLink {
       },
       onP2PCandidate: (payload) =>
         this.p2p?.handleCandidate(payload.connectionId, payload.candidate, payload.sdpMid),
+      // 对端放弃 p2p：释放 pending 通道与 ICE，不必等 markDirectPending 的完整预算。
+      onP2PClose: (payload) => this.p2p?.handleRemoteClose(payload.connectionId),
       onPing: (nonce) => {
         this.sendFrame({ type: "pong", payload: nonce ? { nonce } : {} });
       },
@@ -256,24 +262,17 @@ export class ControlLink {
       }
       this.runtime.create("host", incoming.client, incoming.connectionId);
       const active = this.runtime.sessions.get(incoming.connectionId)!;
-      // runtime.create 把 Host 等同为已选路（Relay 老路径）。v3 客户端总会显式发
-      // transport.selected，且可能早于 connect.incoming 到达；保留默认 true 会忽略
-      // 早到的选路，Relay 两端都在等对方 attach（relay.ready 互等）。先置 false，
-      // 由下面的早到选路 / 直连候选 / 默认 Relay 分支决定。
+      // 选路未定：v3 客户端总会显式发 transport.selected，且可能先于 connect.incoming
+      // 到达。保留 runtime.create 的默认 true 会忽略早到的选路，导致两端互等 relay.ready。
       active.transportSelected = false;
       if (incoming.direct) {
         markDirectPending(active, this.options.connectTimeoutMs ?? 10_000);
       }
-      const prefersP2P = incoming.p2pPreferred === true;
       active.relay = incoming.relay;
-      if (prefersP2P) {
-        // P2P：等对端 offer/通道（本端有适配器）或 client 回落 relay 的选路；
-        // 不提前 return——连接 ready 后仍要注册业务监听（onConnection）。
-        //
-        // 窗口必须覆盖客户端**完整选路预算**：P2P 超时（默认 8s）之后，客户端还要逐个
-        // 试 Host 上报的 LAN 地址（每个 3s）才回落到 Relay。原来只给 p2p+1.5s，弱网或
-        // LAN 地址不可达时会在客户端仍在选路时误判 `transport_timeout`（真机验收复现：
-        // 第二个客户端进桌面 100% 超时）。
+      if (incoming.p2pPreferred === true) {
+        // P2P：等对端 offer/通道或 client 回落 relay 的选路；不提前 return，连接 ready
+        // 后仍要注册业务监听。窗口须覆盖客户端完整选路预算（p2p 超时 + LAN 逐址重试），
+        // 否则弱网下会在客户端仍选路时误判 transport_timeout（§5.2/§5.3）。
         markDirectPending(
           active,
           (this.options.p2p?.timeoutMs ?? 8000) + (this.options.connectTimeoutMs ?? 10_000),

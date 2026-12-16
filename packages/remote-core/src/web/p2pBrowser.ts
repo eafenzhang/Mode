@@ -20,12 +20,19 @@ interface NativeCandidateLike {
 interface NativePeerConnectionLike {
   onicecandidate: ((event: { candidate: NativeCandidateLike | null }) => void) | null;
   ondatachannel: ((event: { channel: NativeDataChannelLike }) => void) | null;
+  /** 建链期快速失败：failed/closed 时不需求等满协商超时。 */
+  onconnectionstatechange?: (() => void) | null;
+  oniceconnectionstatechange?: (() => void) | null;
+  readonly connectionState?: string;
+  readonly iceConnectionState?: string;
   createDataChannel(label: string): NativeDataChannelLike;
   createOffer(): Promise<{ type: string; sdp?: string }>;
   createAnswer(): Promise<{ type: string; sdp?: string }>;
   setLocalDescription(description: { type: string; sdp: string }): Promise<void>;
   setRemoteDescription(description: { type: string; sdp: string }): Promise<void>;
   addIceCandidate(candidate: { candidate: string; sdpMid?: string }): Promise<void>;
+  /** 路径定性用；老浏览器/测试桩可能不实现。 */
+  getStats?(): Promise<Iterable<readonly [string, unknown]>>;
   close(): void;
 }
 
@@ -111,6 +118,7 @@ type CandidateCallback = (candidate: string, sdpMid?: string) => void;
 abstract class BrowserPeerBase {
   protected readonly pc: NativePeerConnectionLike;
   private readonly localCandidateCallbacks: CandidateCallback[] = [];
+  private readonly failureCallbacks = new Set<(reason: string) => void>();
 
   constructor(iceServers: IceServerPayload[]) {
     const Ctor = (globalThis as { RTCPeerConnection?: PeerConnectionCtor }).RTCPeerConnection;
@@ -123,10 +131,29 @@ abstract class BrowserPeerBase {
         callback(candidate.candidate, candidate.sdpMid ?? undefined);
       }
     };
+    // 建链期连接 failed/closed 立即通知协商层，不必等满超时；建链后由通道 onclose 兜。
+    const emitFailure = (): void => {
+      const state = `${this.pc.connectionState ?? ""}/${this.pc.iceConnectionState ?? ""}`;
+      if (!/(failed|closed)/u.test(state)) return;
+      for (const callback of this.failureCallbacks) callback(state);
+    };
+    if ("onconnectionstatechange" in this.pc) this.pc.onconnectionstatechange = emitFailure;
+    if ("oniceconnectionstatechange" in this.pc) this.pc.oniceconnectionstatechange = emitFailure;
   }
 
   onLocalCandidate(callback: CandidateCallback): void {
     this.localCandidateCallbacks.push(callback);
+  }
+
+  onTransportFailure(callback: (reason: string) => void): () => void {
+    this.failureCallbacks.add(callback);
+    return () => this.failureCallbacks.delete(callback);
+  }
+
+  /** 路径定性：把原生 `RTCStatsReport`（Map 形态）直接交给 domain 判定层。 */
+  async getStats(): Promise<Iterable<readonly [string, unknown]> | undefined> {
+    if (this.pc.getStats === undefined) return undefined;
+    return await this.pc.getStats();
   }
 
   addRemoteCandidate(candidate: string, sdpMid?: string): void {

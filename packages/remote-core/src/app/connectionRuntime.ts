@@ -19,6 +19,8 @@ export interface ActiveSession {
   relay: RelayAssignment;
   transportSelected: boolean;
   dataSocket: RemoteSocket | null;
+  /** 路径定性结果（§5.2.1）：p2p 通道探测完成后写入，网守展示用。 */
+  pathDiagnostics?: import("../domain/pathDiagnostics.js").PathDiagnostics;
   listeners: Set<(frame: BusinessFrame) => void>;
   ready: Promise<RemoteConnection>;
   resolveReady: (connection: RemoteConnection) => void;
@@ -79,6 +81,13 @@ export class ConnectionRuntime {
       // 惰性读取：socket 在选路完成后才 attach（create 时还是 null）。
       get bufferedAmount() {
         return sessions.get(connectionId)?.dataSocket?.bufferedAmount ?? 0;
+      },
+      get pathMode() {
+        // `turn` 是 p2p 档位的子形态：由路径探测写入，未探测时为 undefined。
+        return sessions.get(connectionId)?.pathDiagnostics?.mode;
+      },
+      get pathDiagnostics() {
+        return sessions.get(connectionId)?.pathDiagnostics;
       },
       send: (frame) => session.send(frame),
       onFrame: (callback) => {

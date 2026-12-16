@@ -167,6 +167,9 @@ export class WebControlLink {
       onSession: (session) => {
         this.p2pSession = session;
       },
+      ...(this.options.onPathDiagnostics !== undefined
+        ? { onPathDiagnostics: this.options.onPathDiagnostics }
+        : {}),
     });
     this.p2pSession = plane.p2pSession;
     this.dataSocket = plane.dataSocket ?? null;

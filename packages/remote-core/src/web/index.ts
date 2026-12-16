@@ -21,6 +21,11 @@ export {
 } from "./controlLink.js";
 export { type WebBusinessStream } from "./streams.js";
 export { createEncryptedCredentialStore } from "./secureStore.js";
+// 路径定性（remote-control-v3 §5.2.1）：判定是纯函数，浏览器与 Node 共用。
+export type { PathDiagnostics, PathMode } from "../domain/pathDiagnostics.js";
+export { detectPathMode } from "../domain/pathDiagnostics.js";
+export { probePathDiagnostics } from "../app/pathProbe.js";
+export type { TransportKind } from "../domain/controlMessages.js";
 export {
   WebAccountClient,
   WebApiError,

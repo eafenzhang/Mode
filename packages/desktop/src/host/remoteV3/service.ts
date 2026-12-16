@@ -601,6 +601,15 @@ export class RemoteV3HostService implements IRemoteV3Service {
       connectSocket: this.options.connectSocket ?? connectWebSocket,
       p2p: { adapter: this.p2pAdapter, timeoutMs: 8000 },
       onTransport: (transport) => this.options.onTransport?.(transport),
+      onPathDiagnostics: (_connectionId, diagnostics) => {
+        // Host 侧同样记录定性结果（对端是浏览器时 turn 也可能出现）。
+        this.options.log(
+          `remote_v3_path mode=${diagnostics.mode}` +
+            ` local=${diagnostics.localCandidateType}/${diagnostics.localAddressScope}` +
+            ` remote=${diagnostics.remoteCandidateType}/${diagnostics.remoteAddressScope}` +
+            ` rtt_ms=${diagnostics.currentRoundTripTimeMs ?? "-"}`,
+        );
+      },
       fetchPeer: async (deviceId) => {
         const requestPeer = () =>
           fetchRemoteV3Peer({

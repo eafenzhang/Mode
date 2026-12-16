@@ -4,6 +4,7 @@ import type {
   ConnectIncomingPayload,
   ErrorPayload,
   P2PCandidatePayload,
+  P2PClosePayload,
   P2POfferPayload,
   SecureHandshakePayload,
   TransportSelectedPayload,
@@ -18,6 +19,8 @@ export interface ControlFrameHandlers {
   onError(payload: ErrorPayload): void;
   onP2POffer(payload: P2POfferPayload): void;
   onP2PCandidate(payload: P2PCandidatePayload): void;
+  /** 对端放弃该 P2P 连接：释放本端 pending 通道与 ICE，不必等超时。 */
+  onP2PClose(payload: P2PClosePayload): void;
   onPing(nonce?: string): void;
   onPong(): void;
 }
@@ -58,6 +61,9 @@ export function dispatchControlFrame(
       return;
     case "p2p.candidate":
       handlers.onP2PCandidate(frame.payload);
+      return;
+    case "p2p.close":
+      handlers.onP2PClose(frame.payload);
       return;
     case "ping":
       handlers.onPing(frame.payload.nonce);

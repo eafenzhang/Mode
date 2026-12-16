@@ -87,8 +87,16 @@ export class RemoteV3ClientRuntime {
   private readonly defaultP2pAdapter = createWeriftP2PAdapter();
   private profile: RemoteV3ClientProfile | null = null;
   private readonly connections = new Map<string, ClientConnection>();
-  /** 该 Host 的 P2P 数据面在本进程内已被证实不可用（RPC 超时一次即禁用）。 */
-  private readonly p2pDisabledHosts = new Set<string>();
+  /**
+   * 该 Host 的 P2P 数据面被判定不可用后的**冷却截止时间**（毫秒时间戳）。
+   *
+   * 为什么不是永久禁用：P2P 判死通常来自一次网络抖动（切换网卡、对端重启），
+   * 永久禁用会让该 Host 在进程存续期内一直退化成 LAN/Relay，网络恢复也回不去。
+   * 为什么不是「成功一次就清」：真正不通时每次重连都要先等满 8s 协商超时，
+   * 相当于把故障放大成每次调用的额外延迟。冷却窗内直接跳过，过期后重新尝试。
+   */
+  private readonly p2pCooldownUntil = new Map<string, number>();
+  private static readonly P2P_COOLDOWN_MS = 60_000;
   private readonly connecting = new Map<string, Promise<ClientConnection>>();
   private readonly pending = new Map<string, PendingRequest>();
   private clientRefreshInFlight: Promise<RemoteV3ClientProfile> | null = null;
@@ -255,10 +263,21 @@ export class RemoteV3ClientRuntime {
     return mux.open(service, metadata);
   }
 
-  /** 当前（或刚建立的）连接实际选中的链路；无连接返回 null。 */
+  /**
+   * 当前（或刚建立的）连接实际选中的链路；无连接返回 null。
+   *
+   * p2p 档位按路径定性细分：选中候选对含 relay 候选时返回 `turn`
+   * （remote-control-v3 §5.2.1），探测未完成时仍报 `p2p`。
+   */
   getTransport(hostDeviceId: string): "lan" | "p2p" | "turn" | "relay" | null {
-    const transport = this.connections.get(hostDeviceId)?.transport ?? null;
-    if (transport === "lan" || transport === "p2p" || transport === "turn" || transport === "relay") {
+    const entry = this.connections.get(hostDeviceId);
+    if (!entry) return null;
+    if (entry.transport === "p2p") {
+      // 只信路径探测结果：TURN 通道的 `transport.selected` 仍是 p2p。
+      return entry.connection.pathMode === "turn" ? "turn" : "p2p";
+    }
+    const transport = entry.transport;
+    if (transport === "lan" || transport === "relay" || transport === "turn") {
       return transport;
     }
     return null;
@@ -292,14 +311,37 @@ export class RemoteV3ClientRuntime {
     await clearRemoteV3ClientTokens(this.deps.credentials);
   }
 
-  /** 丢弃缓存的连接（可选同时禁用 P2P）；下次 getConnection 会重新建链。 */
+  /**
+   * 丢弃缓存的连接（可选同时禁用 P2P）；下次 getConnection 会重新建链。
+   *
+   * P2P 禁用只对**本次**重试生效：链路一旦整体重建成功就自动解除，否则一次网络抖动
+   * 会让该 Host 在进程存续期内永久退化成 LAN/Relay（网络已恢复也无法自愈）。
+   * 解除点在 `startClient` 建链成功后，而不是这里——重试前仍需保持禁用。
+   */
   private resetConnection(hostDeviceId: string, options: { disableP2p: boolean }): void {
-    if (options.disableP2p) this.p2pDisabledHosts.add(hostDeviceId);
+    if (options.disableP2p) {
+      // 冷却而非永久禁用：到点后重新尝试 P2P，网络恢复能自愈（见 p2pCooldownUntil）。
+      this.p2pCooldownUntil.set(
+        hostDeviceId,
+        Date.now() + RemoteV3ClientRuntime.P2P_COOLDOWN_MS,
+      );
+    }
     const existing = this.connections.get(hostDeviceId);
     if (!existing) return;
     this.connections.delete(hostDeviceId);
     existing.mux.dispose();
     existing.link.close();
+  }
+
+  /** P2P 是否处于冷却期；过期项顺手清理，避免 Map 无界增长。 */
+  private isP2pCoolingDown(hostDeviceId: string): boolean {
+    const until = this.p2pCooldownUntil.get(hostDeviceId);
+    if (until === undefined) return false;
+    if (Date.now() >= until) {
+      this.p2pCooldownUntil.delete(hostDeviceId);
+      return false;
+    }
+    return true;
   }
 
   private getConnection(hostDeviceId: string): Promise<ClientConnection> {
@@ -470,13 +512,23 @@ export class RemoteV3ClientRuntime {
       accessToken,
       identity: profile.identity,
       connectSocket: this.deps.connectSocket,
-      // 不传 p2p 即等价于禁用：该 Host 一旦出现 P2P RPC 超时，本次会话内只走 LAN/Relay。
-      ...(this.p2pDisabledHosts.has(hostDeviceId)
+      // 冷却期内不传 p2p 即等价于禁用，只走 LAN/Relay；冷却过期后自动恢复尝试。
+      ...(this.isP2pCoolingDown(hostDeviceId)
         ? {}
         : { p2p: { adapter: this.deps.p2pAdapter ?? this.defaultP2pAdapter, timeoutMs: 8000 } }),
       onTransport: (transport) => {
         selectedTransport = transport;
         this.deps.onTransport?.(transport);
+      },
+      onPathDiagnostics: (_connectionId, diagnostics) => {
+        // 路径定性晚于选路到达：只更新展示与日志，不改已绑定的数据面。
+        // `turn` 只能从这里产生（p2p 档位的子形态，见 remote-control-v3 §5.2.1）。
+        this.deps.log(
+          `remote_v3_path host=${hostDeviceId.slice(0, 8)} mode=${diagnostics.mode}` +
+            ` local=${diagnostics.localCandidateType}/${diagnostics.localAddressScope}` +
+            ` remote=${diagnostics.remoteCandidateType}/${diagnostics.remoteAddressScope}` +
+            ` rtt_ms=${diagnostics.currentRoundTripTimeMs ?? "-"}`,
+        );
       },
       onError: (error) => this.deps.log(`remote_v3_client_error code=${error.code}`),
       fetchPeer: (deviceId) =>
@@ -509,6 +561,9 @@ export class RemoteV3ClientRuntime {
     try {
       await link.start();
       const connection = await link.connect(hostDeviceId);
+      // 建链成功即结束本次冷却：降级只服务一次重试，避免把抖动固化成永久退化。
+      // 冷却窗由 resetConnection 设置，见 p2pCooldownUntil。
+      this.p2pCooldownUntil.delete(hostDeviceId);
       const mux = new StreamMux({
         send: (frame) => connection.send(frame),
         onStream: () => undefined,

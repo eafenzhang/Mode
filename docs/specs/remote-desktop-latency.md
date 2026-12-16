@@ -46,7 +46,11 @@ IDR 请求，IDR 体积大进一步抬高峰值，形成正反馈。
    `set-bitrate` 同时更新 Mean/Max/Buffer，避免复杂画面把链路打成突发。
 6. **读数必须可信**：
    - `fps` = 采样窗内解码帧数 / 实际经过秒数（四舍五入）；首个窗口按采集器创建时刻起算。
-   - 状态条显示传输方式（lan / p2p / relay），以及综合丢帧数（含重同步丢弃）。
+   - 状态条显示传输方式（lan / p2p / turn / relay；`turn` 只在选中的 ICE 候选对含
+     relay 候选时出现，判定见 `remote-control-v3.md` §5.2.1 `pathMode`），以及综合
+     丢帧数（含重同步丢弃）。
+   - RTT 优先取 ICE 选中候选对的 `currentRoundTripTime`；取不到时回退媒体 ping/pong，
+     并在读数里标注来源——后者含可靠有序队列的排队时间，不能当物理 RTT 用。
 7. **HEVC 必须硬解优先**：`probeHevcDecodeSupport` 带 `hardwareAcceleration:"prefer-hardware"`；
    不满足就回 H.264（软解 1080p 会把解码端直接压到 ~27fps）。
 
@@ -59,7 +63,7 @@ IDR 请求，IDR 体积大进一步抬高峰值，形成正反馈。
 | 传输队列水位 | `RemoteSocket.bufferedAmount` → `RemoteStream.bufferedAmount` | p2p/werift 与 WS 各自实现 |
 | 丢帧/重同步 | 主控 renderer `nativeMediaSession` | 唯一判决点；中继只做背压丢弃 |
 | 生产者降帧 | 主控 renderer `producerRate` | 由丢帧/RTT 采样驱动，经 `set-bitrate` 下发 |
-| 传输方式 | 主控 v3 client 连接 | 会话建立结果带回 renderer，只读展示 |
+| 传输方式 | 主控 v3 client 连接 | 会话建立结果带回 renderer，只读展示；`turn` 由 ICE 选中候选对判定（§2.6），不在选路时猜测 |
 
 ```text
 采样窗(3s) 结束

@@ -16,7 +16,9 @@ export interface HelloPayload {
   protocols: number[];
   capabilities: string[];
   clientVersion?: string;
-  addresses?: string[];
+  // 曾有 `addresses?: string[]`：服务端从不读它（0 处消费），Host 实际经 REST 注册
+  // （`remoteV3/service.ts` 的 `addresses`）上报 LAN 地址。字段已删除，避免对端以为
+  // 「在 hello 里声明地址就能被用于直连」。
 }
 
 export interface HelloAckPayload {

@@ -13,6 +13,9 @@ import type {
  *
  * DataChannel 承载与 LAN direct 相同的 `relay` 信封文本帧；ICE 服务器来自
  * connect.* 下发的 `iceServers`（STUN + coturn 临时凭证）。证书信任按系统 CA。
+ *
+ * 除通道本身外还提供两项诊断能力（remote-control-v3 §5.2.1/§5.2.2）：
+ * `getStats()` 供路径定性，`onTransportFailure` 供建链期快速失败。
  */
 interface WeriftDataChannel {
   send(data: string | Buffer): void;
@@ -82,6 +85,7 @@ type CandidateCallback = (candidate: string, sdpMid?: string) => void;
 abstract class WeriftPeerBase {
   protected readonly pc: RTCPeerConnection;
   private readonly localCandidateCallbacks = new Set<CandidateCallback>();
+  private readonly failureCallbacks = new Set<(reason: string) => void>();
 
   constructor(iceServers: IceServerPayload[]) {
     this.pc = new RTCPeerConnection({ iceServers: toWeriftIceServers(iceServers) });
@@ -92,11 +96,29 @@ abstract class WeriftPeerBase {
         callback(candidate.candidate, candidate.sdpMid);
       }
     };
+    // 建链期 failed/closed 立即通知协商层，避免空等 8s 协商超时。
+    const emitFailure = (): void => {
+      const state = `${this.pc.connectionState}/${this.pc.iceConnectionState}`;
+      if (!/(failed|closed)/u.test(state)) return;
+      for (const callback of this.failureCallbacks) callback(state);
+    };
+    this.pc.onconnectionstatechange = emitFailure;
+    this.pc.oniceconnectionstatechange = emitFailure;
   }
 
   onLocalCandidate(callback: CandidateCallback): () => void {
     this.localCandidateCallbacks.add(callback);
     return () => this.localCandidateCallbacks.delete(callback);
+  }
+
+  onTransportFailure(callback: (reason: string) => void): () => void {
+    this.failureCallbacks.add(callback);
+    return () => this.failureCallbacks.delete(callback);
+  }
+
+  /** 路径定性：werift 的 `getStats()` 返回 Map 形态，与浏览器同构。 */
+  async getStats(): Promise<Iterable<readonly [string, unknown]> | undefined> {
+    return await this.pc.getStats();
   }
 
   addRemoteCandidate(candidate: string, sdpMid?: string): void {

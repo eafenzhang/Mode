@@ -22,6 +22,13 @@ export interface RemoteConnection {
   readonly role: "host" | "client";
   /** 当前数据面 socket 的发送队列水位；未选路/未 attach 时为 0。 */
   readonly bufferedAmount: number;
+  /**
+   * 数据面路径定性（remote-control-v3 §5.2.1）：`turn` 是 p2p 档位的子形态，
+   * 只有路径探测完成后才有值；未探测或后端不支持时缺省。仅用于展示与排障。
+   */
+  readonly pathMode?: import("../domain/pathDiagnostics.js").PathMode;
+  /** 路径诊断明细（候选类型、地址作用域、RTT）；不含 IP/端口/凭据。 */
+  readonly pathDiagnostics?: import("../domain/pathDiagnostics.js").PathDiagnostics;
   send(frame: BusinessFrame): void;
   onFrame(callback: (frame: BusinessFrame) => void): () => void;
   onClose(callback: () => void): () => void;
@@ -41,6 +48,14 @@ export interface ControlLinkOptions {
   onError?: (error: RemoteError) => void;
   /** Client 选路完成后回调（p2p/lan/relay）；用于观测与测试。 */
   onTransport?: (transport: import("../domain/controlMessages.js").TransportKind) => void;
+  /**
+   * 路径定性完成回调（remote-control-v3 §5.2.1）：p2p 档位建链后异步到达，
+   * 可能在 `onTransport` 之后。`turn` 只能由这里产出。
+   */
+  onPathDiagnostics?: (
+    connectionId: string,
+    diagnostics: import("../domain/pathDiagnostics.js").PathDiagnostics,
+  ) => void;
   /** Control WS 非主动关闭时回调；Host 用它触发重连，Client 用它清理缓存。 */
   onClose?: (details: { code: number; reason: string }) => void;
   /**
@@ -59,6 +74,8 @@ export interface ControlLinkOptions {
     adapter: import("./p2p.js").P2PAdapter;
     /** p2p 协商总超时（含 offer/answer/ICE）；缺省 8000ms。 */
     timeoutMs?: number;
+    /** 发送看门狗窗口；缺省 8000ms，`0` 关闭。 */
+    sendTimeoutMs?: number;
   };
   clientVersion?: string;
   connectTimeoutMs?: number;

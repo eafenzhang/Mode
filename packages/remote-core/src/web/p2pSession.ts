@@ -4,6 +4,7 @@ import type { RemoteSocket } from "../app/controlTypes.js";
 import type { ControlFrame } from "../domain/controlFrames.js";
 import type { IceServerPayload } from "../domain/controlMessages.js";
 import { RemoteError } from "../domain/errors.js";
+import type { PathDiagnostics } from "../domain/pathDiagnostics.js";
 import type { ControlEnvelope } from "./transport.js";
 
 /**
@@ -17,8 +18,12 @@ export class WebP2PSession {
     timeoutMs?: number;
     send: (type: string, payload: Record<string, unknown>) => void;
     onError: (error: Error) => void;
+    /** 路径定性完成回调（remote-control-v3 §5.2.1）。 */
+    onPathDiagnostics?: (diagnostics: PathDiagnostics) => void;
   };
   private negotiation: P2PNegotiation | null = null;
+  private connectionId = "";
+  private latest: PathDiagnostics | undefined;
   private readonly waiters: Array<{
     predicate: (frame: ControlFrame) => boolean;
     resolve: (frame: ControlFrame) => void;
@@ -34,12 +39,17 @@ export class WebP2PSession {
     connectionId: string,
     iceServers: IceServerPayload[],
   ): Promise<RemoteSocket | undefined> {
+    this.connectionId = connectionId;
     const negotiation = new P2PNegotiation({
       adapter: this.options.adapter,
       ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
       send: (frame) => this.options.send(frame.type, frame.payload as Record<string, unknown>),
       waitForFrame: (predicate, timeoutMs) => this.waitForFrame(predicate, timeoutMs),
       onError: (error) => this.options.onError(error),
+      onPathDiagnostics: (_connectionId, diagnostics) => {
+        this.latest = diagnostics;
+        this.options.onPathDiagnostics?.(diagnostics);
+      },
     });
     this.negotiation = negotiation;
     const socket = await negotiation.negotiateAsInitiator(connectionId, iceServers);
@@ -62,6 +72,11 @@ export class WebP2PSession {
 
   handleCandidate(connectionId: string, candidate: string, sdpMid?: string): void {
     this.negotiation?.handleCandidate(connectionId, candidate, sdpMid);
+  }
+
+  /** 路径定性结果；探测未完成或后端不支持时返回 undefined。 */
+  get pathDiagnostics(): PathDiagnostics | undefined {
+    return this.latest;
   }
 
   close(): void {
@@ -98,12 +113,17 @@ export async function openWebP2P(params: {
   onError: (error: Error) => void;
   /** 协商开始前回调：调用方需要先登记 session 才能收到 answer/candidate。 */
   onSession?: (session: WebP2PSession) => void;
+  /** 路径定性完成回调。 */
+  onPathDiagnostics?: (diagnostics: PathDiagnostics) => void;
 }): Promise<{ session: WebP2PSession; socket: RemoteSocket | undefined }> {
   const session = new WebP2PSession({
     adapter: params.adapter,
     ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
     send: params.send,
     onError: params.onError,
+    ...(params.onPathDiagnostics !== undefined
+      ? { onPathDiagnostics: params.onPathDiagnostics }
+      : {}),
   });
   params.onSession?.(session);
   const socket = await session.open(params.connectionId, params.iceServers);

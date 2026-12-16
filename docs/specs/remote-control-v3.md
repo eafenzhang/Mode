@@ -161,15 +161,25 @@ Control frame 是服务端可读 JSON，**不得含业务明文**。业务明文
 
 ### 5.2 选路
 
-目标顺序：
+目标顺序（按运行时分档，见下方「为何桌面与浏览器顺序不同」）：
 
 ```text
-WebRTC DataChannel (Noise)  ->  LAN direct (WS/WSS + Noise)  ->  Relay (WSS + Noise)
+桌面 Client   LAN direct (WS/WSS + Noise) -> WebRTC DataChannel (Noise) -> Relay
+浏览器 Client WebRTC DataChannel (Noise) -> LAN direct (WS/WSS + Noise) -> Relay
 ```
 
-- Client 选路顺序为 `p2p -> lan -> relay`：先按 `connect.accepted.iceServers`
-  发起 WebRTC 协商（`p2p.offer/answer/candidate`），协商失败或 8s 超时回落 LAN，
-  LAN 不可用再回落 Relay。Host 按 `transport.selected` 应用结果。
+- 两个运行时都按各自顺序**串行**尝试，前两档都失败才回落 Relay；Host 按
+  `transport.selected` 应用结果，不猜数据面。
+- 桌面 Client 先试 LAN：有 direct 候选时整组地址给 2s 总预算（每地址 ≤1.5s，
+  最多 4 个）——直连是纯 WS，`bufferedAmount` 可靠、没有 DTLS/SCTP 拥塞窗口，
+  媒体隧道走它更稳；LAN 未命中再按 `connect.accepted.iceServers` 协商 WebRTC。
+- 浏览器 Client 先试 WebRTC：原生 `RTCPeerConnection` 打洞成功时省掉 Host 上报地址
+  与混合内容判断；失败或 8s 超时再试 LAN，最后 Relay（`web/dataPlane.ts`）。
+- 「为何桌面与浏览器顺序不同」：顺序差异是产品语义而非缺陷——桌面优先用确定性更强的
+  直连（`bufferedAmount` 真实反映 SCTP/内核缓冲），浏览器优先用无需 Host 地址的 P2P。
+  因此**同一网络下桌面报 `lan`、浏览器报 `p2p` 是允许的**，状态条按实际选路展示；
+  跨端横向比较必须看 `pathMode`（见 5.2.1），不能只看传输名。
+- 8s 是 p2p 协商总预算（含 offer/answer/ICE）；协商失败或超时只降级，不发错误帧。
 - DataChannel 承载与 LAN direct 完全相同的 `relay` 信封帧（Noise 密文），因此
   runtime 无需区分 P2P 与直连；信令走服务端 Control 转发，服务端不见明文。
 - Noise 单条消息上限 64KB：浏览器与 Node 一样在明文层按 48KB 分片（浏览器实现为
@@ -202,6 +212,43 @@ WebRTC DataChannel (Noise)  ->  LAN direct (WS/WSS + Noise)  ->  Relay (WSS + No
   capability 时，服务端才在 `connect.accepted` 里确认 `p2pPreferred`；Client 仅在
   确认后发起协商。对端不支持时直接走 LAN/Relay，不产生 8s 协商等待。
   P2P、LAN 均失败时回落 Relay。
+
+### 5.2.1 路径判定（`pathMode`）与 `turn` 语义
+
+`TransportKind` 里的 `turn` 不是独立选路档位，而是 **p2p 档位的路径定性**：走 Relay
+分配的数据 WS 是 `relay`，走 WebRTC DataChannel 时再看 ICE 选中的候选对。
+
+- **判定所有者**：`domain/pathDiagnostics.ts`（纯函数，输入 `getStats()` 报告，输出
+  `PathMode`）。任何适配器（werift / 浏览器原生）都只提供 stats，不自行定性。
+- **判定规则**（按优先级，命中即停）：
+  1. 选中候选对任一侧 `candidateType === "relay"` → `turn`；
+  2. 两侧都是 `host` 且地址作用域都不是 `public`/`cgnat`/`reserved` → `lan`；
+  3. 一侧 `host`（private/link-local/loopback）+ 另一侧 `prflx`（作用域未知）→ `lan`
+     （libwebrtc 用 mDNS 隐去局域网地址时的常见形状）；
+  4. 其余 → `p2p`。
+- **地址作用域归 cgnat**：`100.64.0.0/10` 与 Tailscale 的 `fd7a:115c:a1e0::/48`
+  归 `cgnat`（overlay 网，不算物理局域网），因此经 Tailscale 打通的通道报 `p2p`，
+  不报 `lan`——否则状态条会让人误以为同网段。
+- **选中对要重试读取**：原生 libwebrtc/werift 可能在选中候选对出现在 `getStats()`
+  之前就打开 DataChannel。读取失败或只拿到 `P2P` 时，按 50ms 间隔最多重试 5 次
+  （总 ≤250ms），避免把 LAN/TURN 通道永久误标成 `p2p`，也避免拖慢建链。
+  `getStats()` 本身必须带超时（≤250ms）且失败不阻塞建链。
+- **状态条与日志**：`RemoteDesktopTransport` 仍取 `lan/p2p/turn/relay`，其中
+  `turn` 只能由 `pathMode` 产出；日志只记 `pathMode`、候选类型与地址作用域、
+  RTT，不落 IP/端口（AGENTS.md 日志纪律），也不落与凭据相关的 TURN 用户名。
+
+### 5.2.2 数据面边界（P2P 通道）
+
+- **分片上限**：`__p2pChunk` 的重组必须有界——单条消息 ≤4 MiB、分片数 ≤65535、
+  并行重组 ≤8 条、30s 未完成即淘汰；任一条超限 **fail closed**（关闭通道），
+  与 DSHF 分片的约束一致。缺片仍按「丢弃半条消息」处理，不关闭通道。
+- **候选上限**：单条连接接收的远端 ICE 候选 ≤128 条，超出视为协议错误。
+- **发送看门狗**：适配器提供 `sendTimeoutMs` 时，发送后若 `bufferedAmount`
+  在超时窗内**未下降**，判定对端不 ACK，按 `RTC_SEND_TIMEOUT` 关闭通道，让
+  上层回落 LAN/Relay；不得靠 RPC 超时兜底（那会先付出一次 15s 调用延迟）。
+- **建链快速失败**：适配器必须把 `connectionState`/`iceConnectionState` 变成
+  `failed`/`closed` 的事件转成协商期的立即 reject；协商成功后才失效的转成通道关闭。
+  不能只依赖 8s 协商超时。
 
 ### 5.3 降级与恢复
 
@@ -572,8 +619,10 @@ P3 已接线的部分：
   （身份/注册/刷新/目录/GitHub Device Flow 代理）；`/v3` 页面已提供登录、设备目录、
   加密 RPC 与工作区隧道连通测试。远程桌面主控原语 `createWebRemoteDesktopSession`
   已落地（HTTP 桥 + 双 `remote.ws` 隧道 + `nativeMediaSession.openSocket` 注入，
-  信令状态机与桌面 Host 共用），`/v3` 已挂载远程桌面页并复用现有会话面；
-  完整工作区页面仍待实现，见 [remote-control-v3-web.md](./remote-control-v3-web.md)。
+  信令状态机与桌面 Host 共用），`/v3` 已挂载远程桌面页并复用现有会话面。
+  工作区的**接入逻辑**已落地（`openWebWorkspace` 走 `/ws/host` 隧道），独立工作区
+  页面见 [remote-control-v3-web.md](./remote-control-v3-web.md)（该文已标记实现；
+  本文件此前写「仍待实现」属过期表述）。
 - WebRTC/P2P：Node（werift）与浏览器（RTCPeerConnection）均已落地，含回落。
   LAN direct 已落地；LAN 监听可选 TLS（提供受信任 key/cert 时
   `https/wss`，地址以 `wss://` 进入目录，自签名不支持），未配置时仍为明文 WS。Control 中断

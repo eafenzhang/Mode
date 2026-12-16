@@ -36,7 +36,18 @@ import type {
 export function parseHello(payload: Record<string, unknown>): HelloPayload {
   exactKeys(
     payload,
-    ["role", "deviceId", "accessToken", "protocols", "capabilities", "clientVersion", "addresses"],
+    [
+      "role",
+      "deviceId",
+      "accessToken",
+      "protocols",
+      "capabilities",
+      "clientVersion",
+      // 旧客户端仍可能带 `addresses`（历史字段）。保留在白名单里只为不把它们的
+      // hello 判成非法，但**不再解析进结果**：服务端从不消费它，LAN 地址一律经
+      // REST 注册上报。新实现不应发送该字段。
+      "addresses",
+    ],
     "hello",
   );
   const role = payload.role;
@@ -52,9 +63,6 @@ export function parseHello(payload: Record<string, unknown>): HelloPayload {
   };
   if (payload.clientVersion !== undefined) {
     result.clientVersion = readString(payload, "clientVersion", "hello", { max: 64 });
-  }
-  if (payload.addresses !== undefined) {
-    result.addresses = readStringArray(payload, "addresses", "hello", { max: 8 });
   }
   return result;
 }

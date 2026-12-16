@@ -62,3 +62,37 @@ export type {
   RemoteSocket,
 } from "./app/controlTypes.js";
 export { ControlLink, toControlUrl } from "./app/controlLink.js";
+export type {
+  AddressFamily,
+  AddressScope,
+  CandidateSummary,
+  IceCandidateType,
+  PathDiagnostics,
+  PathMode,
+  StatsReportLike,
+} from "./domain/pathDiagnostics.js";
+export { detectPathMode, summarizeAddress, summarizeIceCandidate } from "./domain/pathDiagnostics.js";
+export {
+  PATH_PROBE_RETRY_COUNT,
+  PATH_PROBE_RETRY_DELAY_MS,
+  PATH_PROBE_TIMEOUT_MS,
+  probePathDiagnostics,
+  readStatsWithTimeout,
+} from "./app/pathProbe.js";
+export type {
+  P2PAdapter,
+  P2PChannel,
+  P2PChannelSocketOptions,
+  P2PInitiator,
+  P2PPeerDiagnostics,
+  P2PResponder,
+} from "./app/p2p.js";
+export {
+  DEFAULT_P2P_SEND_TIMEOUT_MS,
+  P2P_CHUNK_ASSEMBLY_TTL_MS,
+  P2P_CHUNK_MAX_ASSEMBLIES,
+  P2P_CHUNK_MAX_MESSAGE_BYTES,
+  P2P_CHUNK_MAX_TOTAL,
+  p2pChannelAsSocket,
+  waitForChannel,
+} from "./app/p2p.js";
