@@ -5643,6 +5643,11 @@ impl TurnRecorder {
             output_tokens: progress.usage.output_tokens as i64,
             computed_total_tokens: (progress.usage.input_tokens + progress.usage.output_tokens)
                 as i64,
+            // 失败 turn 也可能已有 partial reasoning / cache 事实（`TurnProgress.usage`
+            // 是 `ModelUsage`，字段齐全），不能只记 input/output。
+            reasoning_tokens: progress.usage.reasoning_tokens as i64,
+            cache_read_input_tokens: progress.usage.cache_read_tokens as i64,
+            cache_creation_input_tokens: progress.usage.cache_write_tokens as i64,
             model_request_count: progress.model_requests as i64,
             model_retry_count: self.model_retry_count as i64,
             tool_call_count: progress.tool_calls as i64,
@@ -6053,6 +6058,21 @@ impl TurnRecorder {
                 )
             })
             .unwrap_or((0, 0, 0, 0, 0));
+        // reasoning / cache 也从 `turn.completed` 的 usage 取：`TurnUsageRecord` 的
+        // 这两个字段此前一直走 `Default`（0），于是「使用统计」的
+        // `reasoningTokens`/`cacheReadTokens` 恒 0——即使模型真的报了 thinking 与
+        // 缓存命中。payload 的键由 `agent-core` 的 `turn.completed` 构造处给出
+        // （`reasoningTokens`/`cacheReadTokens`/`cacheWriteTokens`）。
+        let (reasoning_tokens, cache_read_tokens, cache_write_tokens) = payload
+            .map(|payload| {
+                let usage = payload.usage.clone().unwrap_or(Value::Null);
+                (
+                    usage_value(&usage, "reasoningTokens"),
+                    usage_value(&usage, "cacheReadTokens"),
+                    usage_value(&usage, "cacheWriteTokens"),
+                )
+            })
+            .unwrap_or((0, 0, 0));
         let record = TurnUsageRecord {
             session_id: self.session_id.clone(),
             turn_id,
@@ -6064,6 +6084,9 @@ impl TurnRecorder {
             input_tokens,
             output_tokens,
             computed_total_tokens: computed_total,
+            reasoning_tokens,
+            cache_read_input_tokens: cache_read_tokens,
+            cache_creation_input_tokens: cache_write_tokens,
             model_request_count: model_requests,
             // C3 T2：adapter 重试次数（stream recovery 不计入；夹具 §2.2/§2.3）。
             model_retry_count: self.model_retry_count as i64,

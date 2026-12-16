@@ -928,6 +928,28 @@ turn 从不落这张表。结果：用户聊了几十万 token 之后，「每�
 **验收**：一次普通对话后，「每日 Token 趋势图」与「模型用量」必须出现该模型
 当天的数据；`model_usage` 行数与 turn 内的模型步数一致。
 
+### 5.9c `turn_usage` 补 `reasoning`/`cache` 字段（2026-12-17）
+
+**背景**：`TurnUsageRecord` 的 `reasoning_tokens` / `cache_read_input_tokens` /
+`cache_creation_input_tokens` 三列此前一直走 `Default`（0）——`record_turn_usage`
+只从 `turn.completed` 的 usage 里读 `inputTokens`/`outputTokens`。于是「使用统计」
+的 `reasoningTokens` / `cacheReadTokens` 恒为 0，即使 provider 真的报了 thinking
+与缓存命中（真机实测：一次对话 `cache_read_input_tokens` 实际是 2304，DB 记 0）。
+
+**规则**：
+
+- `record_turn_usage`（成功/取消）与 `record_failure_progress`（失败）都从
+  `turn.completed` 的 `usage` / `TurnProgress.usage` 读 `reasoningTokens` /
+  `cacheReadTokens` / `cacheWriteTokens` 写入对应列。
+- `TurnUsageRecord.cache_creation_input_tokens` 承接 provider 的 `cacheWriteTokens`
+  （命名沿用既有 schema，不改列名）。
+- 失败 turn 也带 `partial` 事实：`TurnProgress.usage` 是完整的 `ModelUsage`，
+  失败前已发生的 reasoning/cache 消耗不应丢。
+
+**已知差异**：`time_to_first_token_ms` / `first_token_at` 仍恒 `NULL`——首 token
+时刻没有在 `EventSink` 里记录的事实来源。而 `v4/usage/stats` 的
+`avgTimeToFirstTokenMs` 恒 `null`，且 UI 当前不消费该字段。
+
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 
 oracle 工具声明逐字（`TodoWrite`/`TodoRead`/`ExitPlanMode`）：
