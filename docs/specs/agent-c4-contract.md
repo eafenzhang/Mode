@@ -1012,7 +1012,35 @@ UI 弹出审批框；批准后该数组变空且工具继续执行。
 `table_ddl` 只保留列/主键/默认值，**丢弃 CHECK 约束**。因此用基线库测
 「CHECK 会拒绝非法值」永远是绿的——这正是上面那个 bug 逃过单测的原因。
 需要验证约束的用例必须用 `SessionStore::open`（文件不存在时跑迁移）得到
-生产 DDL，见 `crud.rs::tool_usage_status_only_accepts_the_four_schema_values`。
+生产 DDL，见 `crud.rs::tool_usage_status_only_accepts_the_schema_values`。
+
+### 5.9f 审批答复的 `optionId → response` 翻译（2026-12-17）
+
+**背景（P0 缺陷）**：审批弹窗出现、用户点「允许」之后工具并没有执行，
+`tool_usage` 停在 `running` 且没有 `error_message`，文件也没写出来。
+
+根因在答复形状上：UI 的 `resolveInteraction` 送
+`answer: { optionId: "allow_once" }`，而 agent 侧
+`ProtocolPermissionHandler` 期待的是 `PermissionResponse`
+（`{ decision, reason?, modifiedInput?, permissionUpdates? }`）。
+`interaction_answer_result` 只是把 `payload.answer` 原样回传，因此 agent
+拿到一个缺 `decision` 的对象，反序列化失败 → 按拒绝处理（`denied`），
+工具静默不执行。
+
+**规则**：
+
+- `PendingInteractions` 的每条登记项除 `ReplyHandle` 外，**同时保留原始
+  请求 payload**（`request`）。理由：答复的语义不能脱离请求解释——
+  `optionId` 是请求侧 `options[]` 里的键，只有和请求放一起才能翻成
+  `PermissionResponse`。
+- `interaction_answer_result` 收到 `answer` 时：
+  - 若 `answer` 已带 `decision`（新客户端或手工构造），原样使用；
+  - 否则用 `answer.optionId` 在请求的 `options[]` 里查 `response` 并回传它；
+  - 查不到 `optionId` → 回落 `denied`（不放行未知答复）。
+- userInput 类走同一 `answer` 通道，但 payload 本身就是最终形状，不做翻译。
+
+**验收**：审批弹窗点「允许」后，工具真的执行（`tool_usage.status` 变
+`completed`、目标文件出现），turn 正常收尾。
 
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 

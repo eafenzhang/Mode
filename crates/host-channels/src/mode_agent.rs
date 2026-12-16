@@ -256,9 +256,14 @@ fn settle_pending_interaction(
     else {
         return;
     };
-    if let Some(reply) = pending.take(session_id, &interaction_id) {
-        reply.respond(agent_process::RequestReply::Result(
-            crate::mode_agent_interactions::interaction_answer_result(&envelope.payload),
+    if let Some(entry) = pending.take_entry(session_id, &interaction_id) {
+        // 答复按**原始请求**翻译（§5.9f）：UI 只送 optionId，agent 要
+        // PermissionResponse；不翻译会让审批通过后工具静默不执行。
+        entry.reply.respond(agent_process::RequestReply::Result(
+            crate::mode_agent_interactions::interaction_answer_with_request(
+                &envelope.payload,
+                &entry.request,
+            ),
         ));
     }
 }
