@@ -468,3 +468,41 @@ fn uninstall_never_deletes_outside_plugin_cache() {
         "cache 根外的路径不能被删除"
     );
 }
+
+/// 配置文件损坏时，写路径必须失败并且**不覆盖**原文件。
+///
+/// 2026-12-17 缺陷：`config()` 用 `read_json_object(...).unwrap_or_default()`，
+/// 文件解析失败时得到空 Map；`set_enabled` 随后写回一份只有 `plugins` 的配置，
+/// 把 `command`/`storage` 等同文件里的兄弟键和其他插件的启用状态一起清空，
+/// 且没有任何提示（用户表现为「禁用一个插件后其他配置全丢了」）。
+#[test]
+fn set_enabled_refuses_to_overwrite_a_corrupt_config() {
+    let root = TempRoot::new("corrupt-config");
+    let service = service(&root);
+    let config_path = root
+        .path()
+        .join("home")
+        .join(".mode")
+        .join("cli")
+        .join("config.json");
+    fs::create_dir_all(config_path.parent().expect("config dir")).expect("mkdir");
+    // 一份刻意损坏但含决定性的兄弟键：修好后必须原样还在。
+    let corrupt = "{\"command\":{\"disabledCommands\":[\"keep-me\"]},\"plugins\":{";
+    fs::write(&config_path, corrupt).expect("write corrupt");
+
+    let result = service.set_enabled("any@any", false);
+    assert!(
+        result.is_err(),
+        "配置损坏时 set_enabled 必须失败，而不是用空配置覆盖写回"
+    );
+    // 关键断言：文件内容一字未改（没有被「修」成只有 plugins 的版本）。
+    let after = fs::read_to_string(&config_path).expect("read back");
+    assert_eq!(
+        after, corrupt,
+        "配置损坏时不得写回——兄弟键 command.disabledCommands 会因此丢失"
+    );
+    assert!(
+        after.contains("keep-me"),
+        "原文件里的兄弟键必须完好"
+    );
+}

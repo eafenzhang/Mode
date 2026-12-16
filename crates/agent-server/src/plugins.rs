@@ -118,12 +118,42 @@ impl PluginService {
         }
     }
 
-    fn config(&self) -> Map<String, Value> {
-        read_json_object(&self.config_path).unwrap_or_default()
+    /// 读 `cli/config.json`（区分「文件不存在」与「读/解析失败」）。
+    ///
+    /// 不能用 `unwrap_or_default()` 一律当空配置：写路径（`set_enabled` 等）是
+    /// 「读整份 → 改一个键 → 写回」，文件损坏时当成空 Map 会用只有 `plugins` 的
+    /// 内容**覆盖整份 config.json**，`command`/`storage` 等兄弟键与其他插件的启用
+    /// 状态一并丢失且无提示（真机缺陷：禁用一个插件导致其余配置清空）。
+    ///
+    /// 返回 `Err` 让写路径显式失败，用户看到错误而不是静默丢配置。
+    fn config(&self) -> Result<Map<String, Value>, String> {
+        match fs::read_to_string(&self.config_path) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(object)) => Ok(object),
+                Ok(_) => Err(format!(
+                    "{} 的内容不是 JSON 对象；拒绝覆盖写回",
+                    self.config_path.display()
+                )),
+                Err(error) => Err(format!(
+                    "{} 解析失败（{error}）；拒绝覆盖写回",
+                    self.config_path.display()
+                )),
+            },
+            // 首次使用没有配置文件：空配置是正确语义。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+            Err(error) => Err(format!(
+                "读取 {} 失败（{error}）",
+                self.config_path.display()
+            )),
+        }
     }
 
+    /// 读路径：配置文件损坏时退化成空配置（只影响读，不写回，因此不会丢数据）。
+    ///
+    /// 写路径必须用 [`Self::config`] 拿到 `Err` 并中止——两者语义不同，不能合并。
     fn plugin_config(&self) -> plugin_discovery::PluginConfig {
-        plugin_discovery::read_plugin_config(&self.config())
+        let config = self.config().unwrap_or_default();
+        plugin_discovery::read_plugin_config(&config)
     }
 
     fn write_config(&self, config: &Map<String, Value>) -> Result<(), String> {
@@ -400,7 +430,8 @@ impl PluginService {
         plugin_id: &str,
         enabled: bool,
     ) -> Result<PluginsSetEnabledResult, String> {
-        let mut config = self.config();
+        // 配置损坏时这里会返回 Err 并中止：绝不能拿空配置写回（会清空整份 config.json）。
+        let mut config = self.config()?;
         let plugins = config
             .entry("plugins".to_string())
             .or_insert_with(|| Value::Object(Map::new()));
