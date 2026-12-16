@@ -435,6 +435,23 @@ fn conversation_snapshot(
             .or_else(|| {
                 crate::methods::v4_frames::last_turn_error(store.db_path(), session_id)
             }),
+        // 待审批项（§5.9d）：同 subscribe 路径。
+        pending_interactions: server
+            .find_runtime(session_id)
+            .map(|runtime| {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as i64)
+                    .unwrap_or(0);
+                runtime
+                    .pending_interactions_raw()
+                    .iter()
+                    .filter_map(|(_, payload)| {
+                        crate::v4_projection::permission_requested_to_pending(payload, at)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     });
     Some((snapshot, seq))
 }

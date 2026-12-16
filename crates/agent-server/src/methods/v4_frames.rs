@@ -269,6 +269,26 @@ pub(crate) fn handle_conversation_subscribe(
             .find_runtime(session_id)
             .and_then(|runtime| runtime.last_error())
             .or_else(|| last_turn_error(&db_path_of(server).ok()?, session_id)),
+        // 待审批项只存在于进程内的 runtime（§5.9d）；冷会话拿不到也没意义——
+        // 对应的反向请求早已随连接消失。
+        pending_interactions: server
+            .find_runtime(session_id)
+            .map(|runtime| {
+                // `createdAt` 用当前时刻：事件 payload 不带它，而待审批项按定义
+                // 存活时间很短（等用户答复）。排序稳定性由 requestId 兜底。
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as i64)
+                    .unwrap_or(0);
+                runtime
+                    .pending_interactions_raw()
+                    .iter()
+                    .filter_map(|(_, payload)| {
+                        crate::v4_projection::permission_requested_to_pending(payload, at)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     });
     let subscription_id = format!(
         "sub-{}-{}-1",

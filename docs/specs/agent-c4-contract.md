@@ -950,6 +950,49 @@ turn 从不落这张表。结果：用户聊了几十万 token 之后，「每�
 时刻没有在 `EventSink` 里记录的事实来源。而 `v4/usage/stats` 的
 `avgTimeToFirstTokenMs` 恒 `null`，且 UI 当前不消费该字段。
 
+### 5.9d v4 审批投影：`pendingInteractions`（2026-12-17）
+
+**背景（P0 缺陷）**：`v4_projection` 的事件循环只处理 6 种事件
+（TurnStarted/ModelStreaming/ToolUpdated/TurnCompleted/TurnFailed/SessionTitleUpdated），
+**不含 `permission.requested` / `permission.resolved`**；快照与 `empty_patch()`
+里的 `pending_interactions` 都写死 `Vec::new()` / `None`。
+
+而 v4 会话 UI 的审批入口只有一条：`V4InteractionDialogs` 读
+`snapshot.pendingInteractions`（`packages/ui/src/v4/V4InteractionDialogs.tsx`）
+渲染 `PermissionDialog`。legacy 的 `modeSessionStore.permissionRequest` 与
+`TaskInteractionBadge` 都只服务旧 task 投影，v4 不使用。
+
+后果：桌面端 v4 会话遇到需要审批的工具（`Write`/`Edit`/`Bash` 写操作——
+`agent_core::permission::evaluate` 默认对这些返回 `Decision::Ask`）时，
+agent 经 `ProtocolPermissionHandler` 发出 `interaction/requestPermission` 反向请求
+并阻塞等待，但 UI 因为没有 pending 项而不弹窗，用户无从批准。只能等
+`REVERSE_REPLY_TIMEOUT`（15s）超时失败——真机上表现为「发了消息没有任何反应」。
+
+**规则**：
+
+- `v4_projection` 处理 `SessionEventType::PermissionRequested`：
+  - 把事件 payload 的 `requestId` 作为 `interactionId`，
+    `kind = "permission"`，`createdAt` 取事件时刻；
+  - `payload` 用 `PendingInteractionPayload::Permission(PermissionRequestPayload)`，
+    字段映射：`toolCallId`/`toolName` 直取，`summary` 取事件的 `reason`，
+    `detail` 取事件的 `input`，`options` 由事件的 `options[]` 转
+    `V4PermissionOption`（`optionId`/`kind`/`name`/`description` 直取）。
+  - 发出 `state.updated` 增量，`pendingInteractions` 为「当前全部待处理项」的
+    全量列表（协议该字段是数组替换语义，不是增量追加）。
+- `SessionEventType::PermissionResolved`：按 `requestId` 从待处理集合移除，
+  同样发全量列表。
+- 待处理集合的所有者是 `LiveDeltaState`（与 `text_rows`/`tool_rows` 同级），
+  随订阅建立、随快照重建——**不新增第二个状态源**。
+- 快照路径：`SnapshotStateFacts` 增加 `pending_interactions` 事实，
+  `build_snapshot` 填入 `control`/顶层同名字段（当前协议位置是顶层
+  `pendingInteractions`）。
+- `anchorRowId` 暂为 `null`：工具行与审批项的关联需要 tool row 索引，本切片
+  不做（登记为差异，不影响弹窗出现）。
+
+**验收**：触发一次 `Write` 工具时，订阅帧里出现
+`state.updated.pendingInteractions[0].payload.kind === "permission"`，
+UI 弹出审批框；批准后该数组变空且工具继续执行。
+
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 
 oracle 工具声明逐字（`TodoWrite`/`TodoRead`/`ExitPlanMode`）：

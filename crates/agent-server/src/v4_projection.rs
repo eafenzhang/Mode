@@ -442,6 +442,11 @@ pub struct SnapshotStateFacts<'a> {
     /// `turn_usage.status='error'` 的最后一行（冷会话重开也要能带回原因——
     /// 否则「重启后错误消失」会让用户以为问题解决了）。口径见 §5.9a。
     pub last_error: Option<agent_protocol::v4_snapshot::SessionErrorInfo>,
+    /// 待处理审批/输入交互（`pendingInteractions`）。口径见 §5.9d。
+    ///
+    /// 冷会话恒空：待审批项只存在于进程内的 runtime 里，进程退出即失效
+    /// （对应反向请求也会随连接消失）。
+    pub pending_interactions: Vec<agent_protocol::v4_snapshot::PendingInteraction>,
 }
 
 /// 组装完整快照（21 键全量；per-key 的登记差异见契约 §5.9）。
@@ -595,7 +600,7 @@ pub fn build_snapshot(
             auto_drain: facts.auto_drain,
             pause_reason: None,
         },
-        pending_interactions: Vec::new(),
+        pending_interactions: facts.pending_interactions,
         pending_commands: Vec::new(),
         background_works: Vec::new(),
         subagents: Some(facts.subagents),
@@ -633,6 +638,12 @@ pub struct LiveDeltaState {
     pub turn_rows: Option<(String, u64, u64)>,
     /// 工具行（toolCallId → rowId）。
     pub tool_rows: BTreeMap<String, u64>,
+    /// 待处理的审批/输入交互（interactionId → 投影项）。
+    ///
+    /// v4 UI 的审批弹窗只读 `snapshot.pendingInteractions`（见 §5.9d），
+    /// 这里缺失会让「需要审批的工具」永远等不到用户答复。用 BTreeMap 而不是
+    /// Vec 是为了按 interactionId 幂等增删；输出时按 `created_at` 排序。
+    pub pending_interactions: BTreeMap<String, agent_protocol::v4_snapshot::PendingInteraction>,
 }
 
 impl LiveDeltaState {
@@ -643,6 +654,7 @@ impl LiveDeltaState {
             reasoning_rows: BTreeMap::new(),
             turn_rows: None,
             tool_rows: BTreeMap::new(),
+            pending_interactions: BTreeMap::new(),
         }
     }
 
@@ -1016,6 +1028,36 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                 ..empty_patch()
             }));
         }
+        // 审批交互（§5.9d）：v4 UI 的弹窗只读 `pendingInteractions`，不接这两个
+        // 事件的话「需要审批的工具」在桌面端永远等不到用户答复。
+        SessionEventType::PermissionRequested => {
+            if let Some(payload) = event.payload.as_ref() {
+                if let Some(pending) = permission_requested_to_pending(payload, at) {
+                    state
+                        .pending_interactions
+                        .insert(pending.interaction_id.clone(), pending);
+                    deltas.push(state_updated_delta(StatePatch {
+                        pending_interactions: Some(pending_interactions_sorted(state)),
+                        ..empty_patch()
+                    }));
+                }
+            }
+        }
+        SessionEventType::PermissionResolved => {
+            // payload 的 `requestId` 与 requested 的 `requestId` 同源。
+            if let Some(request_id) = event
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("requestId"))
+                .and_then(Value::as_str)
+            {
+                state.pending_interactions.remove(request_id);
+                deltas.push(state_updated_delta(StatePatch {
+                    pending_interactions: Some(pending_interactions_sorted(state)),
+                    ..empty_patch()
+                }));
+            }
+        }
         SessionEventType::SessionTitleUpdated => {
             if let Ok(Some(payload)) =
                 event.payload_as::<agent_protocol::session_event::SessionTitleUpdatedPayload>()
@@ -1250,6 +1292,113 @@ pub fn turn_failed_to_session_error(
         underlying_error_detail: error.underlying_error_detail.clone(),
         attribution,
     }
+}
+
+/// `permission.requested` 事件 payload → `PendingInteraction`（§5.9d）。
+///
+/// 事件 payload 是 `agent_core::PermissionRequest` 的序列化（`permission_event_payload`
+/// 剔掉了 sessionId/turnId 并加了 `fullAccessSupported`）。这里按需读字段而不是
+/// 整包反序列化成 `PermissionRequest`：事件里 `sessionId` 已被剔除，强类型会失败。
+pub fn permission_requested_to_pending(
+    payload: &Value,
+    at: i64,
+) -> Option<agent_protocol::v4_snapshot::PendingInteraction> {
+    use agent_protocol::v4_snapshot::{
+        PendingInteraction, PendingInteractionKind, PendingInteractionPayload,
+        PermissionRequestKind, PermissionRequestPayload, V4PermissionOption, V4PermissionOptionKind,
+    };
+
+    let interaction_id = payload
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let tool_call_id = payload
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let tool_name = payload
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // `summary` 用事件的 `reason`（`Tool has side effects and requires approval`
+    // 之类）；空串兜底成工具名，避免弹窗标题空白。
+    let summary = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{tool_name} requires approval"));
+    let detail = payload.get("input").cloned().unwrap_or(Value::Null);
+    let options = payload
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let object = entry.as_object()?;
+                    let option_id = object.get("optionId").and_then(Value::as_str)?;
+                    let name = object.get("name").and_then(Value::as_str)?;
+                    // 事件的 `kind` 是 PermissionOptionKind（`allow_once` /
+                    // `allow_project` / `deny`），v4 侧是 `allowOnce`/`allowAlways`/`deny`。
+                    // 两套标签不同，必须显式映射——直接 serde 会全部落到兜底值。
+                    let kind = match object.get("kind").and_then(Value::as_str) {
+                        Some("allow_project") => V4PermissionOptionKind::AllowAlways,
+                        Some("deny") => V4PermissionOptionKind::Deny,
+                        Some("allow_once") => V4PermissionOptionKind::AllowOnce,
+                        _ => V4PermissionOptionKind::AllowOnce,
+                    };
+                    Some(V4PermissionOption {
+                        option_id: option_id.to_string(),
+                        // v4 侧字段叫 `label`（不是事件的 `name`）。
+                        label: name.to_string(),
+                        kind,
+                        // `response` 是回传运行时的完整答复；事件里已有该对象，
+                        // 原样透传（缺省时由 UI 按 optionId 提交，不影响弹窗）。
+                        response: object
+                            .get("response")
+                            .and_then(|raw| serde_json::from_value(raw.clone()).ok()),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(PendingInteraction {
+        interaction_id,
+        kind: PendingInteractionKind::Permission,
+        // 工具行与审批项的关联需要 tool row 索引（本切片不做，登记在 §5.9d）。
+        anchor_row_id: None,
+        created_at: Number::from(at),
+        auto_resolution: None,
+        payload: PendingInteractionPayload::Permission(PermissionRequestPayload {
+            kind: PermissionRequestKind::Permission,
+            tool_call_id,
+            tool_name,
+            summary,
+            detail,
+            free_text: None,
+            // `origin` 只表示「子智能体发起」（`InteractionOrigin` 带 childSessionId
+            // 等字段）；主 turn 的审批没有该事实，保持 None。
+            origin: None,
+            display: None,
+            full_access_option: None,
+            options,
+        }),
+    })
+}
+
+/// 待处理交互的全量列表（协议该字段是数组替换语义，不是增量追加）。
+pub fn pending_interactions_sorted(
+    state: &LiveDeltaState,
+) -> Vec<agent_protocol::v4_snapshot::PendingInteraction> {
+    let mut items: Vec<_> = state.pending_interactions.values().cloned().collect();
+    items.sort_by_key(|item| (item.created_at.as_i64().unwrap_or(0), item.interaction_id.clone()));
+    items
 }
 
 #[cfg(test)]
@@ -1512,5 +1661,157 @@ mod tests {
         assert_eq!(state.text_rows.get("msg_4").copied(), Some(6));
         assert_eq!(state.tool_rows.get("call_live").copied(), Some(7));
         assert_eq!(state.turn_rows, Some(("msg_3".to_string(), 4, 5)));
+    }
+}
+
+#[cfg(test)]
+mod pending_interaction_tests {
+    use super::*;
+    use agent_protocol::session_event::{SessionEvent, SessionEventType};
+
+    fn permission_event(request_id: &str, tool_name: &str) -> SessionEvent {
+        SessionEvent {
+            event_id: format!("evt-{request_id}"),
+            session_id: "sess_probe".to_string(),
+            turn_id: Some("turn_0".to_string()),
+            seq: 1,
+            trace_id: None,
+            timestamp: 1_700_000_000_000,
+            delivery_kind: None,
+            event_type: SessionEventType::PermissionRequested,
+            payload: Some(serde_json::json!({
+                "input": { "file_path": "a.txt", "content": "hello" },
+                "reason": "Tool has side effects and requires approval",
+                "requestId": request_id,
+                "riskLevel": "medium",
+                "options": [
+                    { "kind": "allow_once", "name": "Allow once", "optionId": "allow_once" },
+                    { "kind": "allow_project", "name": "Allow for project", "optionId": "allow_project" },
+                    { "kind": "deny", "name": "Deny", "optionId": "deny" }
+                ],
+                "toolCallId": "call_1",
+                "toolName": tool_name,
+                "fullAccessSupported": true
+            })),
+        }
+    }
+
+    #[test]
+    fn permission_requested_projects_to_pending_permission() {
+        // §5.9d：这条链路缺失时，v4 UI 的审批弹窗永不出现（P0 缺陷）。
+        let event = permission_event("req_1", "Write");
+        let payload = event.payload.as_ref().expect("payload");
+        let pending = permission_requested_to_pending(payload, 42).expect("必须投影出 pending");
+
+        assert_eq!(pending.interaction_id, "req_1");
+        assert_eq!(
+            pending.kind,
+            agent_protocol::v4_snapshot::PendingInteractionKind::Permission
+        );
+        assert_eq!(pending.created_at.as_i64(), Some(42));
+        // anchorRowId 本切片不做（登记在 §5.9d）。
+        assert!(pending.anchor_row_id.is_none());
+
+        match &pending.payload {
+            agent_protocol::v4_snapshot::PendingInteractionPayload::Permission(permission) => {
+                assert_eq!(permission.tool_call_id, "call_1");
+                assert_eq!(permission.tool_name, "Write");
+                // summary 取事件的 reason，不是空串。
+                assert_eq!(
+                    permission.summary,
+                    "Tool has side effects and requires approval"
+                );
+                assert_eq!(permission.detail["file_path"], "a.txt");
+                // 三个选项都要在，且 kind 标签**跨协议映射**正确
+                // （事件 allow_once/allow_project/deny → v4 allowOnce/allowAlways/deny）。
+                assert_eq!(permission.options.len(), 3);
+                assert_eq!(
+                    permission.options[0].kind,
+                    agent_protocol::v4_snapshot::V4PermissionOptionKind::AllowOnce
+                );
+                assert_eq!(
+                    permission.options[1].kind,
+                    agent_protocol::v4_snapshot::V4PermissionOptionKind::AllowAlways,
+                    "allow_project 必须映射成 allowAlways，不是兜底的 allowOnce"
+                );
+                assert_eq!(
+                    permission.options[2].kind,
+                    agent_protocol::v4_snapshot::V4PermissionOptionKind::Deny
+                );
+                // label 取事件的 name。
+                assert_eq!(permission.options[0].label, "Allow once");
+                // 主 turn 的审批没有子智能体 origin。
+                assert!(permission.origin.is_none());
+            }
+            other => panic!("payload 必须是 permission，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_event_without_request_id_is_ignored() {
+        // 没有 requestId 就无法与 PermissionResolved 配对，投影成 None 而不是
+        // 造一个空 id 的弹窗（空 id 会让用户的答复无处可去）。
+        let payload = serde_json::json!({ "toolName": "Write", "reason": "x" });
+        assert!(permission_requested_to_pending(&payload, 1).is_none());
+    }
+
+    #[test]
+    fn permission_requested_emits_state_update_with_pending_list() {
+        let event = permission_event("req_1", "Write");
+        let mut state = LiveDeltaState::from_snapshot(0);
+        let deltas = event_to_deltas(&event, &mut state);
+
+        // 必须发一帧 state.updated，且 pendingInteractions 是「当前全部待处理项」
+        // 的全量列表（协议是数组替换语义）。
+        let patch = deltas
+            .iter()
+            .find_map(|delta| match delta {
+                ConversationDelta::StateUpdated(update) => Some(&update.patch),
+                _ => None,
+            })
+            .expect("PermissionRequested 必须产出 state.updated");
+        let items = patch
+            .pending_interactions
+            .as_ref()
+            .expect("patch 必须带 pendingInteractions");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].interaction_id, "req_1");
+        // 状态里也留下了（下一次全量发送要包含它）。
+        assert_eq!(state.pending_interactions.len(), 1);
+    }
+
+    #[test]
+    fn permission_resolved_removes_the_pending_item() {
+        let mut state = LiveDeltaState::from_snapshot(0);
+        let requested = permission_event("req_1", "Write");
+        let _ = event_to_deltas(&requested, &mut state);
+        assert_eq!(state.pending_interactions.len(), 1);
+
+        let resolved = SessionEvent {
+            event_id: "evt-resolved".to_string(),
+            session_id: "sess_probe".to_string(),
+            turn_id: Some("turn_0".to_string()),
+            seq: 2,
+            trace_id: None,
+            timestamp: 1_700_000_001_000,
+            delivery_kind: None,
+            event_type: SessionEventType::PermissionResolved,
+            payload: Some(serde_json::json!({
+                "requestId": "req_1",
+                "toolCallId": "call_1",
+                "decision": "allow_once"
+            })),
+        };
+        let deltas = event_to_deltas(&resolved, &mut state);
+        let patch = deltas
+            .iter()
+            .find_map(|delta| match delta {
+                ConversationDelta::StateUpdated(update) => Some(&update.patch),
+                _ => None,
+            })
+            .expect("PermissionResolved 必须产出 state.updated");
+        // 列表变空（UI 据此关弹窗）。
+        assert_eq!(patch.pending_interactions.as_deref(), Some(&[][..]));
+        assert!(state.pending_interactions.is_empty());
     }
 }

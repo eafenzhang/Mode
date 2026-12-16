@@ -486,6 +486,12 @@ struct Live {
     title_source: Option<String>,
     updated_at: i64,
     last_error: Option<String>,
+    /// 待处理的审批交互（interactionId → 事件里的原始 payload），§5.9d。
+    ///
+    /// 唯一所有者：`PermissionRequested` 写入、`PermissionResolved` 删除；
+    /// v4 投影与快照都读它。冷会话（进程退出）即清空——待审批项本来就只对
+    /// 活着的反向请求有意义。
+    pending_interactions: std::collections::BTreeMap<String, serde_json::Value>,
     turn_count: u64,
     total_token_count: u64,
     /// 本 runtime 生命周期内最近一次模型请求的 total（`projection.contextUsed`；
@@ -985,6 +991,7 @@ impl SessionRuntime {
                 auto_drain: true,
                 updated_at: record.time_updated,
                 last_error: None,
+                pending_interactions: std::collections::BTreeMap::new(),
                 turn_count: 0,
                 total_token_count: 0,
                 // 冷物化：投影计数与 currentTurnId 都归 0/None（T0 观察 resume 后
@@ -1375,6 +1382,18 @@ impl SessionRuntime {
     /// 当前事件 seq 高水位（`session/subscribe` 结果的 `eventSeq`）。
     pub fn event_seq(&self) -> u64 {
         self.shared.events.current_seq()
+    }
+
+    /// 待处理审批交互的原始事件 payload（§5.9d，按 requestId 排序）。
+    ///
+    /// 返回 `(requestId, eventPayload)`；投影层负责翻译成
+    /// `PendingInteraction`（`permission_requested_to_pending`）。
+    pub fn pending_interactions_raw(&self) -> Vec<(String, Value)> {
+        let live = self.shared.lock();
+        live.pending_interactions
+            .iter()
+            .map(|(key, payload)| (key.clone(), payload.clone()))
+            .collect()
     }
 
     /// 最近一次失败的 `control.lastError` 投影（§5.9a）。
@@ -5358,6 +5377,7 @@ impl TurnRecorder {
 
     fn observe(&mut self, event: &SessionEvent) {
         self.track_tool_window(event);
+        self.track_pending_interaction(event);
         match event.event_type {
             SessionEventType::TurnStarted => self.on_turn_started(event),
             SessionEventType::ModelStreaming => self.on_model_streaming(event),
@@ -5366,6 +5386,50 @@ impl TurnRecorder {
             SessionEventType::TurnFailed => self.on_turn_failed(event),
             SessionEventType::SessionUpdated => self.on_session_updated(event),
             SessionEventType::StreamRecoveryUpdated => self.on_stream_recovery_updated(event),
+            _ => {}
+        }
+    }
+
+    /// 审批交互的待处理集合（§5.9d）：`Live.pending_interactions` 是唯一所有者，
+    /// v4 投影（增量）与快照都从这里读。
+    ///
+    /// 为什么不在 `LiveDeltaState` 里维护：快照路径不持有投影状态（它按 DB + runtime
+    /// 现场构造），两处各存一份就会出现「快照与增量不一致」。放在 `Live` 里，
+    /// 一个会话只有一个集合，且随进程生命周期自然失效（待审批项只对活着的
+    /// 反向请求有意义）。
+    fn track_pending_interaction(&mut self, event: &SessionEvent) {
+        match event.event_type {
+            SessionEventType::PermissionRequested => {
+                let Some(payload) = event.payload.clone() else {
+                    return;
+                };
+                let Some(request_id) = payload
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return;
+                };
+                let key = request_id.to_string();
+                let mut live = self.shared.lock();
+                // 幂等：同一 requestId 重复到达（重放）只刷新 payload，不追加。
+                live.pending_interactions.insert(key, payload);
+                live.updated_at = now_ms();
+            }
+            SessionEventType::PermissionResolved => {
+                let Some(request_id) = event
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("requestId"))
+                    .and_then(Value::as_str)
+                else {
+                    return;
+                };
+                let mut live = self.shared.lock();
+                live.pending_interactions.remove(request_id);
+                live.updated_at = now_ms();
+            }
             _ => {}
         }
     }
