@@ -19,6 +19,10 @@ import {
   type TopicFrameDeliveryKind,
 } from "@mode/shared/mode-protocol-v4";
 import { logger } from "@/logger.js";
+import {
+  isLegacyWatermarkDeltaFrame,
+  legacyDeltaFrameIsTerminal,
+} from "@/v4/legacyConversationFrames.js";
 import type { ConversationTurnNavigatorHydrationResult } from "@/v4/conversationTurnNavigatorHelpers.js";
 import type { ConversationTransport } from "@/v4/transport.js";
 import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
@@ -656,7 +660,11 @@ export class ConversationProjectionStore {
       if (context.recovery) this.markRecoveryFrameSeen();
       return;
     }
-    if (!current || frame.fromSeq !== current.seq) {
+    const legacyWatermark =
+      current !== null &&
+      frame.payload.kind === "deltas" &&
+      isLegacyWatermarkDeltaFrame(frame);
+    if (!current || (!legacyWatermark && frame.fromSeq !== current.seq)) {
       // 规则 2：断档不猜。状态本身仍是 seq=current.seq 时刻的一致投影（这帧没碰它），
       // 所以 base 仍合法——重订阅让服务端裁决续传或全量；若断档发生在 subscribe 的
       // resume 续传帧上（服务端已裁决过一次仍不衔接），丢 base 强制 snapshot 防循环。
@@ -670,6 +678,12 @@ export class ConversationProjectionStore {
       } else {
         this.requestRecovery(context.recovery);
       }
+      return;
+    }
+    if (legacyWatermark && legacyDeltaFrameIsTerminal(frame)) {
+      // 旧 Host 的终态帧带空字段整行 upsert（空文本/空工具入参），直接应用会清空
+      // 已流式显示的内容；保持当前增量投影，改由 recovery 快照拿持久化完整行。
+      this.requestRecovery(context.recovery);
       return;
     }
     const applied = applyConversationDeltas(current, frame.payload.deltas);

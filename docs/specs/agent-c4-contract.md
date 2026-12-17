@@ -732,6 +732,12 @@ PNG 的 read/previewSource 与 text 相同。旧 `session/read` 的 parts 仍是
     并重订阅/恢复。**2026-12-17 修复**：Rust live 转发此前把 `fromSeq`/`toSeq` 都写成
     `event.seq` 且空 delta 事件直接跳过，导致每个增量帧都与上一帧断档、UI 只能靠
     recovery 快照更新——表现为会话页没有动画、步骤和状态不实时。
+  - **旧 Host 兼容（2026-12-17）**：未修复的旧 Host 仍会发送 `fromSeq === toSeq`
+    的水位帧；Renderer 将其识别为 legacy watermark delta 并应用增量、推进到 `toSeq`，
+    不再逐帧判 gap 重订阅（否则流式文本只能在最终 recovery 快照时一次性出现）。
+    旧 Host 的终态帧（`state.updated` 且 `control.canStop === false`）仍跳过并改为
+    请求 recovery 快照：其完成/失败帧携带空字段整行 upsert，直接应用会清空流式文本
+    与工具入参，必须由持久化快照恢复完整行与终态。
 - snapshot 键（21 个）：`availability, backgroundWorks, config, control, goal, inputRouting,
 logEpoch, meta, modelTransition, pendingCommands, pendingInteractions, plan,
 protocolVersion, queue, revision, rows, seq, sessionId, subagents, usage,
