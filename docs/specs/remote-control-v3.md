@@ -609,6 +609,12 @@ P3 已接线的部分：
   v3 工作区与远程桌面仍经 Relay + loopback 工作；切换由 `lanAccessService` 串行
   停旧起新，`getLocalApi()` 会等待启动完成，不再因开关关闭返回
   `HOST_LOCAL_API_UNAVAILABLE`。
+- 2026-12-17 RPC 超时不得保留死连接（真机：「远程连接失败：远程 RPC 超时」后同一
+  应用内重试连续超时，重启/新建连接即恢复）：`RemoteV3ClientRuntime.request` 捕获
+  「远程 RPC 超时」后，无论 transport 是 p2p / LAN / Relay 都必须先
+  `resetConnection` 丢弃该 host 的缓存连接（p2p 同时进入冷却）；自动重试一次仍只对
+  「连接缺失或 p2p」生效，LAN/Relay 超时不自动重放（避免非幂等 RPC 重复执行），但
+  下一次用户重试必须重新建链。
 
 仍在进行：
 

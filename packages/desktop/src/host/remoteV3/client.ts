@@ -120,13 +120,16 @@ export class RemoteV3ClientRuntime {
       // 连接缺席时同样重试一次：对端断开通常先触发 onClose 清掉缓存，等我们捕获超时
       // 时已经查不到它——这恰恰是最典型的需要新建连接的情形。
       // 若旧连接走的是 P2P，还顺带在本进程内禁用 P2P，避免又回到同一条不回帧的 DataChannel。
-      // 只在「数据面已不可信」时重试：连接已被移除（对端断开后的缓存残留）或走 P2P。
-      // 连接仍在且是 LAN/Relay 时，超时更可能是对端不响应；盲目重试会让非幂等 RPC 重复执行。
+      // 只在「数据面已不可信」时自动重试：连接已被移除（对端断开后的缓存残留）或走 P2P。
+      // 连接仍在且是 LAN/Relay 时，超时更可能是对端不响应；自动重试会让非幂等 RPC 重复执行。
       const stale = !connection || connection.transport === "p2p";
-      if (!stale) throw error;
+      // 但**无论如何先丢弃缓存连接**：否则一次瞬态超时会把后续所有重试永久粘在同一条
+      // 死连接上（实测：首条 `/api/server-info` 超时后，再点连接仍复用该 relay 连接
+      // 连续超时，重启应用/新建连接才恢复）。丢弃只影响下一次调用，不重放当前 RPC。
       this.resetConnection(params.hostDeviceId, {
         disableP2p: connection?.transport === "p2p",
       });
+      if (!stale) throw error;
       this.deps.log(
         `remote_v3_rpc_retry host=${params.hostDeviceId.slice(0, 8)} reason=stale_connection transport=${connection?.transport ?? "none"}`,
       );
