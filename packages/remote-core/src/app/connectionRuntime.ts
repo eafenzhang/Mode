@@ -18,6 +18,8 @@ export interface ActiveSession {
   session: SecureSession;
   relay: RelayAssignment;
   transportSelected: boolean;
+  /** Host 等待 transport.selected 的定时器；重复调用 markDirectPending 时必须先清掉旧定时器。 */
+  directPendingTimer?: NodeJS.Timeout;
   dataSocket: RemoteSocket | null;
   /** 路径定性结果（§5.2.1）：p2p 通道探测完成后写入，网守展示用。 */
   pathDiagnostics?: import("../domain/pathDiagnostics.js").PathDiagnostics;
@@ -180,6 +182,26 @@ export class ConnectionRuntime {
       readyResolve = resolve;
       readyReject = reject;
     });
+    let counter = 0;
+    let dataAttached = false;
+    // 必须在 relay.ready 的 onMessage 内同步挂载数据面：对端收到 relay.ready 后可能
+    // 立刻发首条密文帧，ws 可能把两帧放在同一批事件里；等 await 微任务再 attachData
+    // 会让 handleData 先看到 sendData=null 而触发 data_before_ready 关掉会话。
+    const attachData = (): void => {
+      if (dataAttached) return;
+      dataAttached = true;
+      active.session.attachData((bytes) => {
+        this.deps.sendOn(socket, {
+          type: "relay",
+          payload: {
+            connectionId: active.connectionId,
+            targetDeviceId: active.peer.deviceId,
+            counter: counter++,
+            ciphertext: encodeBase64Url(bytes),
+          },
+        });
+      });
+    };
     socket.onMessage((text) => {
       let frame: ControlFrame;
       try {
@@ -188,6 +210,7 @@ export class ConnectionRuntime {
         return;
       }
       if (frame.type === "relay.ready") {
+        attachData();
         readyResolve();
         return;
       }
@@ -218,18 +241,7 @@ export class ConnectionRuntime {
     } finally {
       clearTimeout(timeout);
     }
-    let counter = 0;
-    active.session.attachData((bytes) => {
-      this.deps.sendOn(socket, {
-        type: "relay",
-        payload: {
-          connectionId: active.connectionId,
-          targetDeviceId: active.peer.deviceId,
-          counter: counter++,
-          ciphertext: encodeBase64Url(bytes),
-        },
-      });
-    });
+    attachData();
   }
 
   /**

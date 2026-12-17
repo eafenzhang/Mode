@@ -222,13 +222,18 @@ export class ControlLink {
         this.runtime.sessions.get(connectionId)?.session.close("relay detached");
       },
       onError: (payload) => {
+        const error = new RemoteError(payload.code, payload.message, {
+          retryable: payload.retryable === true,
+        });
         if (payload.connectionId) {
-          this.runtime.sessions
-            .get(payload.connectionId)
-            ?.session.fail(new RemoteError(payload.code, payload.message));
+          this.runtime.sessions.get(payload.connectionId)?.session.fail(error);
           return;
         }
-        this.options.onError?.(new RemoteError(payload.code, payload.message));
+        this.options.onError?.(error);
+        // 链路级 error（如 connect.request 被拒 host_offline）没有 connectionId：
+        // 立刻让等待中的 connect.accepted 失败，否则会白等满 connectTimeout 再被上层
+        // 无差别刷新凭据重试，最终被工作区挂接总超时掩盖真实错误码。
+        this.accepted.rejectAll(error);
       },
       // 只有 Host 接受 WebRTC offer；Client 收到该帧说明路由异常，忽略。
       onP2POffer: (payload) => {

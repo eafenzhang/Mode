@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 
 import {
   ControlLink,
+  RemoteError,
   StreamMux,
   type BusinessFrame,
   type DirectAssignment,
@@ -113,7 +114,9 @@ export class RemoteV3ClientRuntime {
       if (!isRpcTimeout(error)) throw error;
       const connection = this.connections.get(params.hostDeviceId);
       this.deps.log(
-        `remote_v3_rpc_timeout host=${params.hostDeviceId.slice(0, 8)} method=${params.method} transport=${connection?.transport ?? "none"}`,
+        `remote_v3_rpc_timeout host=${params.hostDeviceId.slice(0, 8)} method=${params.method}` +
+          ` path=${typeof params.params?.path === "string" ? params.params.path : "-"}` +
+          ` transport=${connection?.transport ?? "none"}`,
       );
       // 缓存的连接可能已经「死而不僵」：对端重启控制链路/更换会话后，旧连接上的帧
       // 发得出去、回不来，表现为所有 RPC 都超时（同一 Peer 用新连接则正常）。
@@ -365,7 +368,10 @@ export class RemoteV3ClientRuntime {
     const profile = await this.ensureProfile(serverUrl);
     try {
       return await this.startClient(serverUrl, profile, hostDeviceId);
-    } catch {
+    } catch (error) {
+      // 确定性错误（host_offline / device_revoked / identity_mismatch 等）不要刷新
+      // 凭据再重试：刷新 token 是单次消费的，重试会白白再等一轮超时并掩盖原始错误码。
+      if (error instanceof RemoteError && !error.retryable) throw error;
       const refreshed = await this.refreshClient(serverUrl, profile);
       return await this.startClient(serverUrl, refreshed, hostDeviceId);
     }
@@ -508,6 +514,7 @@ export class RemoteV3ClientRuntime {
     if (!profile.accessToken) throw new Error("Client access token 缺失");
     const accessToken = profile.accessToken;
     let selectedTransport: string | null = null;
+    const p2pOffered = !this.isP2pCoolingDown(hostDeviceId);
     const linkOptions: ConstructorParameters<typeof ControlLink>[0] = {
       role: "client",
       serverUrl,
@@ -516,9 +523,9 @@ export class RemoteV3ClientRuntime {
       identity: profile.identity,
       connectSocket: this.deps.connectSocket,
       // 冷却期内不传 p2p 即等价于禁用，只走 LAN/Relay；冷却过期后自动恢复尝试。
-      ...(this.isP2pCoolingDown(hostDeviceId)
-        ? {}
-        : { p2p: { adapter: this.deps.p2pAdapter ?? this.defaultP2pAdapter, timeoutMs: 8000 } }),
+      ...(p2pOffered
+        ? { p2p: { adapter: this.deps.p2pAdapter ?? this.defaultP2pAdapter, timeoutMs: 8000 } }
+        : {}),
       onTransport: (transport) => {
         selectedTransport = transport;
         this.deps.onTransport?.(transport);
@@ -533,7 +540,8 @@ export class RemoteV3ClientRuntime {
             ` rtt_ms=${diagnostics.currentRoundTripTimeMs ?? "-"}`,
         );
       },
-      onError: (error) => this.deps.log(`remote_v3_client_error code=${error.code}`),
+      onError: (error) =>
+        this.deps.log(`remote_v3_client_error code=${error.code} message=${error.message}`),
       fetchPeer: (deviceId) =>
         fetchRemoteV3Peer({
           serverUrl,
@@ -564,9 +572,18 @@ export class RemoteV3ClientRuntime {
     try {
       await link.start();
       const connection = await link.connect(hostDeviceId);
-      // 建链成功即结束本次冷却：降级只服务一次重试，避免把抖动固化成永久退化。
-      // 冷却窗由 resetConnection 设置，见 p2pCooldownUntil。
-      this.p2pCooldownUntil.delete(hostDeviceId);
+      // 本次尝试过 P2P 却仍回落到 Relay：进入冷却窗，下一次重连直接跳过 8s 协商，
+      // 既避免重复等待，也绕开旧版 Host 的 10.5s 选路定时器窗口（LAN 2s + P2P 8s
+      // 之后才到 Relay attach 会触发残留定时器把 session 提前 fail）。
+      // 若本次确实选中 P2P 或 LAN（未走 P2P 回落），则清掉历史冷却，避免永久降级。
+      if (p2pOffered && selectedTransport === "relay") {
+        this.p2pCooldownUntil.set(
+          hostDeviceId,
+          Date.now() + RemoteV3ClientRuntime.P2P_COOLDOWN_MS,
+        );
+      } else {
+        this.p2pCooldownUntil.delete(hostDeviceId);
+      }
       const mux = new StreamMux({
         send: (frame) => connection.send(frame),
         onStream: () => undefined,
@@ -593,6 +610,14 @@ export class RemoteV3ClientRuntime {
       });
       return entry;
     } catch (error) {
+      // 已选出 Relay 但 attach/握手阶段失败（旧 Host 定时器或链路抖动）：同样冷却 P2P，
+      // 让上层重试直接走 LAN/Relay 快速建链。
+      if (p2pOffered && selectedTransport === "relay") {
+        this.p2pCooldownUntil.set(
+          hostDeviceId,
+          Date.now() + RemoteV3ClientRuntime.P2P_COOLDOWN_MS,
+        );
+      }
       // Control 已握手但 connect 失败时不能把 link 留下：每次重试都会多一条常驻 WS。
       link.close();
       throw error;

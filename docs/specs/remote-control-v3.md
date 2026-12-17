@@ -197,6 +197,11 @@ Control frame 是服务端可读 JSON，**不得含业务明文**。业务明文
   HTTP/WS 服务，供 v3 工作区/远程桌面的 E2EE 隧道调用，因此关闭该开关不影响远程控制
   的功能可用性，只是不再尝试 LAN 直连与不启动 LAN 发现/内置 Relay 隧道。
 - Relay 分配独立 data WebSocket；双方用服务端签名 ticket `relay.attach` 后转发密文。
+- 收到 `relay.ready` 时必须**同步**（在读该帧的 `onMessage` 回调内）把安全会话的数据
+  面回调挂到该 Relay socket，再继续处理同一 tick / 同一批到达的 `relay` 密文帧；不得
+  等 `await` 微任务后再 `attachData`。否则对端首条请求与 `relay.ready` 紧邻到达时，
+  Host 的 `SecureSession.handleData` 会因数据面尚未挂载触发 `data_before_ready` 并关闭
+  会话，客户端表现为 `CONNECTION_FAILED relay detached` 或首条 RPC 静默超时。
 - `transport.selected` 在 Noise 握手前由 Client 发送并经 Control 转发；Host 必须按
   消息顺序应用，不能在握手后切换已绑定数据面。
 - `connect.accepted.iceServers` 由服务端组装：STUN 静态配置 + 可选 TURN 凭证。
@@ -615,6 +620,32 @@ P3 已接线的部分：
   `resetConnection` 丢弃该 host 的缓存连接（p2p 同时进入冷却）；自动重试一次仍只对
   「连接缺失或 p2p」生效，LAN/Relay 超时不自动重放（避免非幂等 RPC 重复执行），但
   下一次用户重试必须重新建链。
+- 2026-12-17 连接建立期的确定错误不得拖到超时（真机：Host 离线时客户端 `connect()`
+  仍等满 15s `connect.accepted`，随后无差别刷新 Client 凭据再重连一次，总耗时 >30s
+  被外层挂接超时覆盖）：Client `ControlLink` 收到无 `connectionId` 的链路级 `error`
+  帧时立即以该 `RemoteError(code, message, retryable)` 拒绝等待中的 `connect.accepted`；
+  `RemoteV3ClientRuntime.createConnection` 仅在非 `RemoteError` 或 `retryable=true` 时
+  刷新 Client 凭据并重试一次，`host_offline` 等确定性错误直接上抛。
+- 2026-12-17 Host 选路定时器泄漏（真机：「远程连接失败：远程 RPC 超时」/「远程
+  设备未在 30/60 秒内完成工作区挂接」；关闭 P2P 后 9s 内即成功）：带 direct 候选的
+  `p2pPreferred` 连接在 `acceptIncoming` 中先后调用两次 `markDirectPending`
+  （先 direct 的 10s 预算，再 p2p+connect 的 18s 预算），第二次没有清理第一次的
+  `setTimeout`；客户端 LAN direct（2s）+ P2P（8s）回落 Relay 时，残留的 10.5s 定时器
+  在 `transport.selected` attach 完成前触发 `transport_timeout` 把 session fail 掉，
+  Host 后续数据帧落入已关闭 session 被静默丢弃，客户端首条 RPC 超时。修复：
+  `ActiveSession.directPendingTimer` 记录当前定时器，`markDirectPending` 先 clear 旧的，
+  `applyTransportSelection` 成功后清理定时器。客户端兼容旧 Host：本次尝试过 P2P 但最终
+  选中 Relay（或 Relay attach/握手失败）时写入 `p2pCooldownUntil`（60s），下一次重连
+  直接跳过 P2P 协商（约 4-5s 内到 Relay），命中 P2P/LAN 成功则清冷却自愈。
+- 2026-12-17 v3 工作区挂接总预算为 60s（原 30s 与「LAN 1.5s/2s + P2P 8s + Relay
+  挂接 + 首条 RPC 15s」串行预算重叠，正常慢网会在首条 RPC 尚未返回时被外层计时器
+  截断误报「未在 30 秒内完成工作区挂接」）。
+- 2026-12-17 真机：远端 Host 控制链路抖动/首连竞态会让挂接的首条 `/api/server-info`
+  超时（连接已由 `resetConnection` 丢弃）、`relay detached` 或会话断链；原实现直接
+  失败，用户需手动重试。`attachV3RemoteWorkspace` 的初次 `server-info` 与隧道建立
+  （capability + `/ws/host`）遇到「远程 RPC 超时 / 远程连接已断开，请重试 /
+  relay socket closed」时在旧连接已丢弃/关闭后自动重试一次（间隔 200ms），确定性
+  错误不重试。
 
 仍在进行：
 

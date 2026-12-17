@@ -74,6 +74,10 @@ const listeners = new Set<(event: RemoteV3TunnelEvent) => void>();
 const tunnels = new Map<string, WebSocket>();
 let nextTunnelId = 1;
 let openTunnelCount = 0;
+// 模拟首连常见瞬时失败：首条 /api/server-info 超时、首次 capability 申请断链；
+// attachV3RemoteWorkspace 必须自动重建连接重试，而不是把一次抖动直接抛给用户。
+let serverInfoTransientFailures = 0;
+let capabilityTransientFailures = 0;
 
 function emit(event: RemoteV3TunnelEvent): void {
   for (const listener of listeners) listener(event);
@@ -86,6 +90,14 @@ function toLocalUrl(path: string): string {
 
 const fakeRemoteV3 = {
   async httpRequest(params: { method: string; path: string; headers?: Record<string, string> }) {
+    if (params.path === "/api/server-info" && serverInfoTransientFailures === 0) {
+      serverInfoTransientFailures += 1;
+      throw new Error("远程 RPC 超时");
+    }
+    if (params.path === "/api/rpc-host-capability" && capabilityTransientFailures === 0) {
+      capabilityTransientFailures += 1;
+      throw new Error("远程连接已断开，请重试");
+    }
     const response = await fetch(toLocalUrl(params.path), {
       method: params.method,
       headers: {
@@ -189,6 +201,11 @@ try {
   );
   if (infoAfterReconnect.homedir !== "C:\\v3-fixture") {
     throw new Error(`重连后 RPC 返回了非夹具数据：${JSON.stringify(infoAfterReconnect)}`);
+  }
+  if (serverInfoTransientFailures !== 1 || capabilityTransientFailures !== 1) {
+    throw new Error(
+      `挂接重试未覆盖瞬时失败：serverInfo=${serverInfoTransientFailures} capability=${capabilityTransientFailures}`,
+    );
   }
   console.log("V3_WORKSPACE_RPC_OK");
 } finally {

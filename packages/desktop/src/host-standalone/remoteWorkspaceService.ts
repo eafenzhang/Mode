@@ -227,8 +227,14 @@ type MaterializePromptAttachments = (request: {
   attachments?: ModePromptAttachment[];
 }) => Promise<{ content: string; attachments?: ModePromptAttachment[] }>;
 
-/** v3 远程工作区挂接上限：覆盖 capability → 隧道 → Initialize 全过程。 */
-const V3_WORKSPACE_CONNECT_TIMEOUT_MS = 30_000;
+/**
+ * v3 远程工作区挂接上限：覆盖 capability → 隧道 → Initialize 全过程。
+ *
+ * 不能按「正常 1-2s」估：首连要串行走 LAN direct（≤2s）+ P2P 协商（8s，失败回落）
+ * + Relay attach + Noise 握手 + 首条 RPC（15s 超时），弱网实测 15-20s 才拿到首条
+ * 响应；30s 会和首条 RPC 的 15s 超时几乎同时到点，把可恢复的慢连接误报成挂接超时。
+ */
+const V3_WORKSPACE_CONNECT_TIMEOUT_MS = 60_000;
 
 function createRemoteWorkspaceHandle(params: {
   connectionServices: IServiceAccessor;

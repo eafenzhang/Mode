@@ -3,15 +3,31 @@ import type { ActiveSession } from "./connectionRuntime.js";
 import type { DirectAttachments } from "./directAttachments.js";
 import type { RemoteSocket } from "./controlTypes.js";
 
-/** Host 收到带直连候选的连接后，等待 Client 选路；超时关闭会话，避免一直挂起。 */
+/**
+ * Host 收到带直连候选的连接后，等待 Client 选路；超时关闭会话，避免一直挂起。
+ *
+ * 同一连接可能先后以不同预算调用（例如先按 direct 给 10s，P2P 确认后再给
+ * p2p 超时 + connect 超时）；必须先清掉旧定时器，否则短预算会在客户端仍在
+ * P2P/LAN 选路时把已切到 Relay 的 session 提前 fail 掉（旧 session 关闭后
+ * 后续 RPC 被静默丢弃，客户端表现为首条 RPC 超时）。
+ */
 export function markDirectPending(active: ActiveSession, timeoutMs: number): void {
+  clearDirectPendingTimer(active);
   active.transportSelected = false;
   const timer = setTimeout(() => {
+    active.directPendingTimer = undefined;
     if (!active.transportSelected) {
       active.session.fail(new RemoteError("transport_timeout", "数据面选路超时"));
     }
   }, timeoutMs + 500);
   timer.unref?.();
+  active.directPendingTimer = timer;
+}
+
+function clearDirectPendingTimer(active: ActiveSession): void {
+  if (!active.directPendingTimer) return;
+  clearTimeout(active.directPendingTimer);
+  active.directPendingTimer = undefined;
 }
 
 /** 应用 Client 的选路结果：LAN 直连或 Relay；调用方负责把结果写回 ActiveSession。 */
@@ -56,6 +72,10 @@ export function applyTransportSelection(params: {
   void selectTransport(params)
     .then(() => {
       active.transportSelected = true;
+      if (active.directPendingTimer) {
+        clearTimeout(active.directPendingTimer);
+        active.directPendingTimer = undefined;
+      }
     })
     .catch((error: unknown) => {
       const normalized =

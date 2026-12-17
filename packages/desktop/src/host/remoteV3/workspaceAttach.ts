@@ -12,6 +12,8 @@ const CAPABILITY_TIMEOUT_MS = 15_000;
 const RECONNECT_BASE_MS = 300;
 const RECONNECT_MAX_MS = 5_000;
 const MAX_RECONNECT_ATTEMPTS = 10;
+const ATTACH_TRANSIENT_RETRY_DELAY_MS = 200;
+const ATTACH_TRANSIENT_ATTEMPTS = 2;
 
 interface WorkspaceTunnelEndpoint {
   send(bytes: Uint8Array): void;
@@ -24,8 +26,47 @@ function decodeBody(bodyBase64: string): unknown {
   return JSON.parse(Buffer.from(bodyBase64, "base64").toString("utf8"));
 }
 
+/**
+ * 连接刚建立/对端短暂抖动时产生的瞬时失败：`RemoteV3ClientRuntime` 已丢弃死连接
+ * （timeout）或会话随断链关闭（onClose），重试会重新建链，不会重放旧连接上的请求。
+ */
+function isTransientAttachError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.message === "远程 RPC 超时" ||
+    error.message === "远程连接已断开，请重试" ||
+    error.message === "relay socket closed"
+  );
+}
+
+/** 挂接阶段 GET/隧道建立幂等或可重建：瞬时失败最多再试一次（下次调用自动重新建链）。 */
+async function withTransientAttachRetry<T>(run: () => Promise<T>): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= ATTACH_TRANSIENT_ATTEMPTS; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= ATTACH_TRANSIENT_ATTEMPTS || !isTransientAttachError(error)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, ATTACH_TRANSIENT_RETRY_DELAY_MS));
+    }
+  }
+  throw lastError;
+}
+
 /** 每次重连都重新申请一次性 capability，再打开 `/ws/host` 隧道。 */
 async function openWorkspaceTunnelEndpoint(
+  remoteV3: IRemoteV3Service,
+  hostDeviceId: string,
+): Promise<WorkspaceTunnelEndpoint> {
+  return await withTransientAttachRetry(() =>
+    openWorkspaceTunnelEndpointOnce(remoteV3, hostDeviceId),
+  );
+}
+
+async function openWorkspaceTunnelEndpointOnce(
   remoteV3: IRemoteV3Service,
   hostDeviceId: string,
 ): Promise<WorkspaceTunnelEndpoint> {
@@ -264,12 +305,14 @@ export async function attachV3RemoteWorkspace(params: {
     throw new Error("远程连接已取消");
   }
 
-  const infoResponse = await remoteV3.httpRequest({
-    hostDeviceId,
-    method: "GET",
-    path: "/api/server-info",
-    timeoutMs: CAPABILITY_TIMEOUT_MS,
-  });
+  const infoResponse = await withTransientAttachRetry(() =>
+    remoteV3.httpRequest({
+      hostDeviceId,
+      method: "GET",
+      path: "/api/server-info",
+      timeoutMs: CAPABILITY_TIMEOUT_MS,
+    }),
+  );
   if (infoResponse.status !== 200) {
     throw new Error(`读取对端信息失败（HTTP ${infoResponse.status}）`);
   }
