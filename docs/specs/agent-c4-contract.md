@@ -723,6 +723,15 @@ PNG 的 read/previewSource 与 text 相同。旧 `session/read` 的 parts 仍是
 
 - 观察到 `payload.kind` 两类：`snapshot`（首帧）与 `deltas`；信封 `kind` 恒 `"complete"`；
   `deliveryKind` 观察到 `initial` / `online` / `recovery`。
+- **seq 区间记账（`(fromSeq, toSeq]`，Renderer gap 判定依赖此连续性）**：
+  - snapshot 帧 `fromSeq` 恒为 `0`，`toSeq` = 快照 `seq`（`snapshot.seq`）；
+  - 后续每个 delta 帧 `fromSeq` 恒等于上一帧 `toSeq`，`toSeq` = 本次覆盖到的最后
+    事件 seq；中间没有投影产出的事件（`model.streaming:tool_input_start/delta/end`、
+    `tool.updated:scheduled` 等）只被区间覆盖、不单独成帧，不得制造 seq 空洞；
+  - Renderer `conversationProjectionStore` 在 `frame.fromSeq !== current.seq` 时判 gap
+    并重订阅/恢复。**2026-12-17 修复**：Rust live 转发此前把 `fromSeq`/`toSeq` 都写成
+    `event.seq` 且空 delta 事件直接跳过，导致每个增量帧都与上一帧断档、UI 只能靠
+    recovery 快照更新——表现为会话页没有动画、步骤和状态不实时。
 - snapshot 键（21 个）：`availability, backgroundWorks, config, control, goal, inputRouting,
 logEpoch, meta, modelTransition, pendingCommands, pendingInteractions, plan,
 protocolVersion, queue, revision, rows, seq, sessionId, subagents, usage,
@@ -1074,6 +1083,36 @@ agent 侧等到超时按 `denied` 处理。
 
 **验收**：审批点「允许」后 `tool_usage.status` 变 `completed`、目标文件出现；
 诊断日志里 `HANDLER` 与 `ResolveInteraction` 两行的 `pending` 计数一致（回执前 >0）。
+
+### 5.9h sendText 的 `inputId` 必须是信封 `commandId`（2026-12-17）
+
+**背景（会话页没有动画、步骤和状态不实时）**：`v4/command sendText` 的
+`handle_send_text` 用 `SessionInput::text()` 提交，未把信封 `commandId` 写入
+`input_id`，运行时生成随机 `in_*`；于是 `turn.started.inputId` 与
+`userInput.sourceCommandId` 都是 `in_*`，而 Renderer 的 accepted-input watchdog
+（`conversationProjectionStore.expectAcceptedInputProjection`）要求
+`sourceCommandId === commandId`，2 秒宽限期后必然误判「投影静默」，发起 same-sub
+`resync` → `recovery` 全量快照用 DB 已落库行替换实时投影：正在流式的文本行被丢弃，
+实时步骤/状态被回退（长 turn 超过 2s 必现）。同批修复：
+
+- `handle_send_text` 设置 `SessionInput.input_id = Some(envelope.command_id)`；
+  `session/begin_turn*` 把 `input_id` 写进 `turn.started.inputId`（含首条输入的
+  title 路径与配置失败路径），`v4_projection` 从而把
+  `turnHeader.sourceCommandId` / `userInput.sourceCommandId` 设为 `commandId`；
+- `run_v4_forward` 的 delta 帧 `fromSeq` 恒为上一帧 `toSeq`、`toSeq` 为当前事件
+  seq（区间记账 `(fromSeq, toSeq]`，见 §5.4），无投影产出的事件只被区间覆盖不制造
+  空洞；此前 `fromSeq = toSeq = event.seq` 且跳过空 delta 事件，每个增量都被
+  Renderer 判 gap；
+- live 行状态转换（assistantText/reasoning 完成、toolCall running/success/error、
+  turnHeader 完成/失败）必须**整行 upsert 完整行**（保存流式期间累积的
+  text/input/inputText/base 等）；此前构造空 text/input 的新行，`row.upserted`
+  的整行替换会把已显示正文与入参清空。
+
+**验收**：0.0.143 源构建 + mock provider（慢速流式 + 工具步）：发送后首字前显示
+三点气泡；流式期间文本增量出现、工具行显示「正在读取/读取路径」与状态切换；
+`resync` 调用数为 0；完成后正文保留完整文本并显示赞/踩操作栏。回归测试：
+`crates/agent-server/tests/snapshot.rs`
+`conversation_delta_frames_keep_continuous_seq_ranges`。
 
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 

@@ -714,6 +714,14 @@ impl Session {
         self.begin_turn_inner(prompt, None, false)
     }
 
+    /// 带客户端幂等/归因 id 的普通 turn 开始事件（v4 sendText 的 commandId 或
+    /// `session/send.inputId`）：`turn.started.inputId` 是 v4 投影
+    /// `userInput.sourceCommandId` 的唯一来源，Renderer 用它收口 optimistic overlay
+    /// 与 accepted-input watchdog。
+    pub fn begin_turn_with_input_id(&mut self, prompt: &str, input_id: &str) -> SessionEvent {
+        self.begin_turn_inner(prompt, Some(input_id), false)
+    }
+
     /// 开一个 compact turn（C2 T2；观察形状 `agent-c2-contract.md` §1.2）。
     ///
     /// 与 [`Self::begin_turn`] 的差异（按 compact 夹具的 `turn.started` 载荷逐键对齐）：
@@ -996,6 +1004,25 @@ impl Session {
         prompt: &str,
         title: &str,
     ) -> (SessionEvent, SessionEvent) {
+        self.begin_turn_with_title_inner(prompt, title, None)
+    }
+
+    /// 首条输入 + 客户端幂等/归因 id（v4 createSession.firstInput / sendText）。
+    pub fn begin_turn_with_title_and_input_id(
+        &mut self,
+        prompt: &str,
+        title: &str,
+        input_id: &str,
+    ) -> (SessionEvent, SessionEvent) {
+        self.begin_turn_with_title_inner(prompt, title, Some(input_id))
+    }
+
+    fn begin_turn_with_title_inner(
+        &mut self,
+        prompt: &str,
+        title: &str,
+        input_id: Option<&str>,
+    ) -> (SessionEvent, SessionEvent) {
         let (turn_number, turn_id) = self.allocate_turn();
         let title_event = self.emit(
             Some(&turn_id),
@@ -1006,7 +1033,7 @@ impl Session {
                 "title": title,
             }),
         );
-        let started = self.turn_started_event(turn_number, &turn_id, prompt, None, false);
+        let started = self.turn_started_event(turn_number, &turn_id, prompt, input_id, false);
         (started, title_event)
     }
 

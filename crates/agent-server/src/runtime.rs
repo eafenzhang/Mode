@@ -2729,7 +2729,7 @@ async fn run_configuration_failure(
             next_notification_execution_ordinal(shared),
         )
     } else {
-        session.begin_turn(&item.input.content)
+        session.begin_turn_with_input_id(&item.input.content, &item.input_id)
     };
     let turn_id = started.turn_id.clone();
     recorder.emit(started);
@@ -2890,10 +2890,11 @@ async fn run_one_input(
                     None,
                 )
             } else if let Some(title) = first_title.as_deref() {
-                let (started, title_event) = session.begin_turn_with_title(&content, title);
+                let (started, title_event) =
+                    session.begin_turn_with_title_and_input_id(&content, title, &input_id);
                 (started, Some(title_event))
             } else {
-                (session.begin_turn(&content), None)
+                (session.begin_turn_with_input_id(&content, &input_id), None)
             };
             if let Some(title_event) = title_event {
                 recorder.emit(title_event);

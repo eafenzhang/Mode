@@ -309,7 +309,6 @@ pub enum PendingV4Forward {
         subscription_id: String,
         client_mode: agent_protocol::v4_transport::V4ClientMode,
         log_epoch: String,
-        last_seq: u64,
         cancel: tokio::sync::watch::Receiver<bool>,
     },
     ConversationRecovery {
@@ -317,7 +316,6 @@ pub enum PendingV4Forward {
         topic: String,
         subscription_id: String,
         log_epoch: String,
-        from_seq: u64,
     },
     SessionsIndex {
         workspace_id: String,

@@ -309,7 +309,6 @@ pub(crate) fn handle_conversation_subscribe(
         subscription_id: subscription_id.clone(),
         client_mode: params.client_mode,
         log_epoch: log_epoch.clone(),
-        last_seq: seq,
         cancel,
     });
     serde_json::to_value(ConversationSubscribeResult {
@@ -558,7 +557,6 @@ pub(crate) fn handle_conversation_resync(
             topic: params.topic.clone(),
             subscription_id: subscription_id.clone(),
             log_epoch: log_epoch.clone(),
-            from_seq: params.base.as_ref().map(|base| base.seq).unwrap_or(0),
         });
     } else if let Some(workspace_id) =
         agent_protocol::v4_workspace_config::parse_workspace_config_topic(&params.topic)

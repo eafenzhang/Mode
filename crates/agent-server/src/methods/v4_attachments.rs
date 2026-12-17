@@ -214,7 +214,12 @@ pub(crate) fn handle_send_text(
             ));
         }
     }
-    let input = crate::state::SessionInput::text(payload.text.clone());
+    let mut input = crate::state::SessionInput::text(payload.text.clone());
+    // v4 sendText 的幂等/归因标识就是信封的 commandId：运行时若自行生成 `in_*`，
+    // `turn.started.inputId` / userInput.sourceCommandId 与 renderer 的 commandId 永不
+    // 相等。Renderer 的 accepted-input watchdog 在 2s 后误判投影静默并发起 same-sub
+    // recovery，用 DB 快照覆盖实时 delta 流（会话页动画/步骤/状态丢失、正文被清）。
+    input.input_id = Some(envelope.command_id.clone());
     let meta = crate::runtime::QueueMetaInput {
         client_id: envelope.client_id.clone(),
         mode: payload.mode.clone(),

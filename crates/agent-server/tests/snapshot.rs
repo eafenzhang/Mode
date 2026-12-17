@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_core::provider::{ModelProvider, ScriptStep, ScriptedProvider};
+use agent_core::provider::{ModelProvider, ScriptStep, ScriptToolCall, ScriptedProvider};
 use agent_protocol::snapshot::SessionStateSnapshot;
 use agent_server::{
     run_stdio, AgentServer, Frame, ProviderConfigHub, ProviderSource, RequestId, ServerConfig,
@@ -970,4 +970,181 @@ async fn resume_read_matches_the_recorded_cold_shape() {
     assert_eq!(snapshot["settings"]["thoughtLevel"]["enabled"], json!(true));
     // 顶层 9 键保持。
     assert_eq!(sorted_keys(&snapshot).len(), 9);
+}
+
+// ---------------------------------------------------------------------------
+// v4 conversation 帧 seq 区间连续性（agent-c4-contract.md §5.4）
+// ---------------------------------------------------------------------------
+
+/// Rust live 转发曾把 `fromSeq`/`toSeq` 都写成 `event.seq`，且没有投影产出的
+/// 事件（`model.streaming:tool_input_*` 等）直接跳过：每个 delta 帧都与上一帧断档，
+/// Renderer `conversationProjectionStore` 判 gap → 重订阅/恢复，实时文本/步骤/状态
+/// 只能靠 recovery 快照出现（「会话页面没有动画、步骤和状态不实时」）。
+///
+/// 本用例用 ScriptedProvider 的 `ToolCalls` 步制造 ToolInputStart/Delta/End 这些
+/// 无投影事件，断言帧区间严格满足 `(fromSeq, toSeq]` 衔接且覆盖被跳过的事件。
+#[tokio::test]
+async fn conversation_delta_frames_keep_continuous_seq_ranges() {
+    let fixture = fixture(
+        "v4-frame-seq",
+        vec![
+            ScriptStep::ToolCalls(vec![ScriptToolCall {
+                name: "Read".to_string(),
+                input: json!({ "file_path": "hello.txt" }),
+            }]),
+            ScriptStep::Text("done".to_string()),
+        ],
+    );
+    let mut conn = connect(Arc::clone(&fixture.server)).await;
+    let session_id = create_session(&fixture, &mut conn).await;
+
+    let subscribe = conn
+        .send(
+            "v4/conversation/subscribe",
+            json!({
+                "topic": format!("conversation/{session_id}"),
+                "connectionId": "conn-seq",
+                "clientMode": "desktop-continuous",
+            }),
+        )
+        .await;
+    let ack = conn.result(subscribe).await;
+    assert_eq!(ack["ack"]["mode"], json!("snapshot"));
+
+    let send_id = conn
+        .send(
+            "v4/command",
+            json!({
+                "commandId": "cmd-seq-1",
+                "clientId": "probe-seq",
+                "sessionId": session_id,
+                "type": "sendText",
+                "payload": { "text": "stream a tool step then answer" },
+                "issuedAt": 1,
+            }),
+        )
+        .await;
+    let expected = RequestId::Number(send_id as i64);
+    let mut accepted = false;
+    let mut accepted_input_id: Option<String> = None;
+    let mut frames: Vec<Value> = Vec::new();
+    loop {
+        match conn.next_frame().await {
+            Frame::Response(response) if response.id == expected => {
+                accepted = response.result["status"] == json!("accepted");
+                accepted_input_id = response.result["result"]["inputId"]
+                    .as_str()
+                    .map(str::to_string);
+            }
+            Frame::Notification(notification) if notification.method == "v4/conversation/frame" => {
+                let params = notification.params.expect("v4 frame params");
+                let payload = &params["frame"]["payload"];
+                let terminal = payload["deltas"].as_array().is_some_and(|deltas| {
+                    deltas.iter().any(|delta| {
+                        delta["op"] == json!("state.updated")
+                            && matches!(
+                                delta["patch"]["control"]["phase"].as_str(),
+                                Some("draft" | "error")
+                            )
+                    })
+                });
+                frames.push(params);
+                if terminal && accepted {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let initial = frames.first().expect("必须收到初始快照帧");
+    assert_eq!(initial["frame"]["payload"]["kind"], json!("snapshot"));
+    assert_eq!(initial["frame"]["fromSeq"], json!(0), "snapshot fromSeq 固定 0");
+    let mut previous_to = initial["frame"]["toSeq"].as_u64().expect("snapshot toSeq");
+    assert_eq!(
+        previous_to,
+        initial["frame"]["payload"]["snapshot"]["seq"]
+            .as_u64()
+            .expect("snapshot seq"),
+        "snapshot toSeq 必须等于 snapshot.seq"
+    );
+
+    let mut spans = Vec::new();
+    let mut saw_tool_call = false;
+    let mut saw_assistant_text = false;
+    let mut user_input_source_command_id: Option<String> = None;
+    let mut completed_assistant_text: Option<String> = None;
+    let mut completed_tool_input: Option<String> = None;
+    for frame in &frames[1..] {
+        let payload = &frame["frame"]["payload"];
+        if payload["kind"] != json!("deltas") {
+            continue;
+        }
+        let from = frame["frame"]["fromSeq"].as_u64().expect("fromSeq");
+        let to = frame["frame"]["toSeq"].as_u64().expect("toSeq");
+        assert_eq!(
+            from, previous_to,
+            "delta 帧 fromSeq 必须衔接上一帧 toSeq（区间记账 (fromSeq, toSeq]）"
+        );
+        assert!(to > from, "delta 帧必须推进 seq 区间");
+        previous_to = to;
+        spans.push(to - from);
+        for delta in payload["deltas"].as_array().expect("deltas") {
+            if delta["op"] == json!("row.appended") {
+                match delta["row"]["kind"].as_str() {
+                    Some("toolCall") => saw_tool_call = true,
+                    Some("assistantText") => saw_assistant_text = true,
+                    Some("userInput") => {
+                        user_input_source_command_id = delta["row"]["sourceCommandId"]
+                            .as_str()
+                            .map(str::to_string);
+                    }
+                    _ => {}
+                }
+            }
+            if delta["op"] == json!("row.upserted") {
+                match delta["row"]["kind"].as_str() {
+                    Some("assistantText") if delta["row"]["state"] == json!("complete") => {
+                        completed_assistant_text =
+                            delta["row"]["text"].as_str().map(str::to_string);
+                    }
+                    Some("toolCall") if delta["row"]["status"] == json!("success") => {
+                        completed_tool_input =
+                            delta["row"]["inputText"].as_str().map(str::to_string);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_tool_call, "工具调用行必须经增量帧到达");
+    assert!(saw_assistant_text, "助手文本行必须经增量帧到达");
+    // sendText 的幂等/归因标识必须就是 commandId：Renderer watchdog 用 commandId 对齐
+    // userInput.sourceCommandId，对不上会在 2s 后误发 recovery 覆盖实时流。
+    assert_eq!(
+        accepted_input_id.as_deref(),
+        Some("cmd-seq-1"),
+        "sendText ACK 的 inputId 必须等于 commandId"
+    );
+    assert_eq!(
+        user_input_source_command_id.as_deref(),
+        Some("cmd-seq-1"),
+        "userInput.sourceCommandId 必须等于 sendText commandId"
+    );
+    assert!(
+        spans.iter().any(|span| *span > 1),
+        "ToolInputStart/Delta/End 等无投影事件必须被区间覆盖（span > 1），实际 spans={spans:?}"
+    );
+    // 整行 upsert 必须保留存量内容：否则实时流结束后正文/入参被清空。
+    assert_eq!(
+        completed_assistant_text.as_deref(),
+        Some("done"),
+        "完成态 assistantText upsert 必须带完整正文"
+    );
+    assert!(
+        completed_tool_input
+            .as_deref()
+            .is_some_and(|input| input.contains("hello.txt")),
+        "完成态 toolCall upsert 必须保留入参，实际 {completed_tool_input:?}"
+    );
 }

@@ -575,7 +575,6 @@ async fn run_v4_forward(
         outbound: &mpsc::UnboundedSender<Frame>,
         subscription_id: &str,
         topic: &str,
-        from_seq: u64,
         delivery_kind: agent_protocol::v4_transport::WireDeliveryKind,
         snapshot: agent_protocol::v4_snapshot::ConversationSnapshot,
         seq: u64,
@@ -596,7 +595,9 @@ async fn run_v4_forward(
             frame: ConversationTopicFrame {
                 topic: topic.to_string(),
                 subscription_id: subscription_id.to_string(),
-                from_seq: Number::from(from_seq),
+                // spec：snapshot 帧 fromSeq 固定 0，toSeq 为快照 seq；后续 delta 帧的
+                // fromSeq 必须与它衔接（区间记账 `(fromSeq, toSeq]`）。
+                from_seq: Number::from(0u64),
                 to_seq: Number::from(seq),
                 sent_at: Number::from(now),
                 payload: ConversationFramePayload::Snapshot(Box::new(SnapshotFramePayload {
@@ -620,7 +621,6 @@ async fn run_v4_forward(
             topic,
             subscription_id,
             log_epoch,
-            from_seq,
         } => {
             // resync 的恢复帧：同一 subscription 上补一帧 deliveryKind:"recovery" 的全量
             // 快照；现有 live 转发循环继续服务后续 online 帧。
@@ -634,7 +634,6 @@ async fn run_v4_forward(
                 &outbound,
                 &subscription_id,
                 &topic,
-                from_seq,
                 agent_protocol::v4_transport::WireDeliveryKind::Recovery,
                 snapshot,
                 seq,
@@ -781,7 +780,6 @@ async fn run_v4_forward(
             subscription_id,
             client_mode: _,
             log_epoch,
-            last_seq,
             mut cancel,
         } => {
             // **先订阅、再读快照**：否则「读快照 → 建立广播订阅」之间的 turn 事件
@@ -817,7 +815,6 @@ async fn run_v4_forward(
                 &outbound,
                 &subscription_id,
                 &topic,
-                last_seq,
                 agent_protocol::v4_transport::WireDeliveryKind::Initial,
                 snapshot,
                 seq,
@@ -825,7 +822,8 @@ async fn run_v4_forward(
             let Some(mut receiver) = receiver else {
                 return;
             };
-            // 快照 seq 是跳过水位：≤ 它的 event 已包含在快照里。
+            // 快照 seq 是跳过水位：≤ 它的 event 已包含在快照里；它同时是下一帧
+            // delta 的 fromSeq（区间记账 `(fromSeq, toSeq]`）。
             let mut watermark = seq;
             loop {
                 // unsubscribe / 连接结束 → cancel；runtime 广播关闭 → Closed。
@@ -846,8 +844,14 @@ async fn run_v4_forward(
                         }
                         let deltas = crate::v4_projection::event_to_deltas(&event, &mut live);
                         if deltas.is_empty() {
+                            // 没有投影产出的事件（tool_input_*、tool.updated scheduled 等）
+                            // 不单独成帧，但也**不能**推进 watermark：它们由下一个帧的
+                            // 区间 (fromSeq, toSeq] 覆盖，否则会出现 seq 空洞，Renderer
+                            // 判 gap → 重订阅/恢复，实时文本/步骤/状态全部丢失
+                            // （spec agent-c4-contract.md §5.4）。
                             continue;
                         }
+                        let from_seq = watermark;
                         watermark = event.seq;
                         let ordinal = server.v4_state().next_frame_ordinal(&subscription_id);
                         let now = std::time::SystemTime::now()
@@ -865,7 +869,8 @@ async fn run_v4_forward(
                             frame: ConversationTopicFrame {
                                 topic: topic.clone(),
                                 subscription_id: subscription_id.clone(),
-                                from_seq: Number::from(event.seq),
+                                // 上界是当前事件；下界是上一帧右端点，保证区间衔接。
+                                from_seq: Number::from(from_seq),
                                 to_seq: Number::from(event.seq),
                                 sent_at: Number::from(now),
                                 payload: ConversationFramePayload::Deltas(
@@ -907,7 +912,6 @@ async fn run_v4_forward(
                             &outbound,
                             &subscription_id,
                             &topic,
-                            seq,
                             agent_protocol::v4_transport::WireDeliveryKind::Recovery,
                             snapshot,
                             seq,

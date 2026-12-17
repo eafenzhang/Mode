@@ -17,8 +17,9 @@ use agent_protocol::v4_delta::{
 use agent_protocol::v4_queries::{FileChangeItem, FileChangesResult, FileDiffHunk};
 use agent_protocol::v4_rows::{
     AssistantTextKind, AssistantTextRow, AssistantTextState, ConversationRow, ReasoningKind,
-    ReasoningRow, ReasoningState, RowBase, ToolCallKind, ToolCallRow, ToolCallStatus, ToolOutput,
-    TurnFileChangeState, TurnFileChanges, TurnHeaderKind, TurnHeaderRow, TurnOrigin, TurnState,
+    ReasoningRow, ReasoningState, RowBase, ToolCallError, ToolCallKind, ToolCallRow,
+    ToolCallStatus, ToolOutput, TurnFileChangeState, TurnFileChanges, TurnHeaderKind,
+    TurnHeaderRow, TurnOrigin, TurnState,
     UserInputKind, UserInputOrigin, UserInputRow,
 };
 use agent_protocol::v4_snapshot::{
@@ -623,21 +624,34 @@ pub fn build_snapshot(
     }
 }
 
-/// live 增量映射器的会话侧状态。
+/// 当前 live turn 的头部行与 userInput 行号。
+///
+/// **保存整行而不是仅 rowId**：v4 的 `row.upserted` 是整行替换（`apply.ts` 直接覆盖
+/// 数组槽位）。完成/失败/状态转换时必须提交完整行，否则把流式期间已经显示在界面上的
+/// 正文/入参清空（此前 `row_upserted_assistant_complete` 提交 `text:""`，实时流结束后
+/// 回答消失）。
+#[derive(Clone)]
+pub struct LiveTurnRows {
+    pub turn_id: String,
+    pub header: TurnHeaderRow,
+    pub input_row_id: u64,
+}
+
+/// live 增量映射器的会话侧状态（保存完整行，供状态转换时整行 upsert）。
 #[derive(Default)]
 pub struct LiveDeltaState {
     pub next_row_id: u64,
-    /// 当前 assistant 文本行（assistantMessageId → rowId）。
-    pub text_rows: BTreeMap<String, u64>,
-    /// 当前思考过程行（assistantMessageId → rowId）。
+    /// 当前 assistant 文本行（assistantMessageId → 行）。
+    pub text_rows: BTreeMap<String, AssistantTextRow>,
+    /// 当前思考过程行（assistantMessageId → 行）。
     ///
     /// 与 `text_rows` 分开：同一条 assistant 消息可能先有 reasoning 再有 text，
     /// 两者是不同的 ConversationRow，共用一个 key 会互相覆盖。
-    pub reasoning_rows: BTreeMap<String, u64>,
-    /// 当前 turn（messageId → rowId 对：turnHeader/userInput）。
-    pub turn_rows: Option<(String, u64, u64)>,
-    /// 工具行（toolCallId → rowId）。
-    pub tool_rows: BTreeMap<String, u64>,
+    pub reasoning_rows: BTreeMap<String, ReasoningRow>,
+    /// 当前 turn 的头部行与 userInput 行号。
+    pub turn_rows: Option<LiveTurnRows>,
+    /// 工具行（toolCallId → 行）。
+    pub tool_rows: BTreeMap<String, ToolCallRow>,
     /// 待处理的审批/输入交互（interactionId → 投影项）。
     ///
     /// v4 UI 的审批弹窗只读 `snapshot.pendingInteractions`（见 §5.9d），
@@ -662,19 +676,22 @@ impl LiveDeltaState {
     /// assistant/tool 行登记进映射，后续 `row.delta` 才会更新原行而不是新建重复行。
     pub fn from_snapshot_rows(rows_total: u64, rows: &[ConversationRow]) -> Self {
         let mut state = Self::from_snapshot(rows_total);
-        let mut pending_turn: Option<(String, u64)> = None;
+        let mut pending_turn: Option<TurnHeaderRow> = None;
         for row in rows {
             match row {
                 ConversationRow::TurnHeader(header) => {
                     let row_id = header.base.row_id.as_u64().unwrap_or(0);
                     state.next_row_id = state.next_row_id.max(row_id.saturating_add(1));
-                    pending_turn = Some((header.base.turn_id.clone(), row_id));
+                    pending_turn = Some(header.clone());
                     state.turn_rows = None;
                 }
                 ConversationRow::UserInput(input) => {
-                    if let Some((turn_id, header_id)) = pending_turn.take() {
-                        state.turn_rows =
-                            Some((turn_id, header_id, input.base.row_id.as_u64().unwrap_or(0)));
+                    if let Some(header) = pending_turn.take() {
+                        state.turn_rows = Some(LiveTurnRows {
+                            turn_id: header.base.turn_id.clone(),
+                            header,
+                            input_row_id: input.base.row_id.as_u64().unwrap_or(0),
+                        });
                     }
                 }
                 ConversationRow::AssistantText(text) => {
@@ -686,14 +703,26 @@ impl LiveDeltaState {
                         .or_else(|| text.base.entity_id.clone())
                         .unwrap_or_default();
                     if !key.is_empty() {
-                        state.text_rows.insert(key, row_id);
+                        state.text_rows.insert(key, text.clone());
+                    }
+                }
+                ConversationRow::Reasoning(reasoning) => {
+                    let row_id = reasoning.base.row_id.as_u64().unwrap_or(0);
+                    state.next_row_id = state.next_row_id.max(row_id.saturating_add(1));
+                    let key = reasoning
+                        .assistant_response_id
+                        .clone()
+                        .or_else(|| reasoning.base.entity_id.clone())
+                        .unwrap_or_default();
+                    if !key.is_empty() {
+                        state.reasoning_rows.insert(key, reasoning.clone());
                     }
                 }
                 ConversationRow::ToolCall(tool) => {
                     let row_id = tool.base.row_id.as_u64().unwrap_or(0);
                     state.next_row_id = state.next_row_id.max(row_id.saturating_add(1));
                     if !tool.tool_call_id.is_empty() {
-                        state.tool_rows.insert(tool.tool_call_id.clone(), row_id);
+                        state.tool_rows.insert(tool.tool_call_id.clone(), tool.clone());
                     }
                 }
                 _ => {}
@@ -733,8 +762,7 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                     .unwrap_or_else(|| format!("turn-{}", event.seq));
                 let header_id = format!("{turn_id}:header");
                 let input_id = format!("{turn_id}:input");
-                let header_row_id = state.next_row_id;
-                deltas.push(row_appended(ConversationRow::TurnHeader(TurnHeaderRow {
+                let header_row = TurnHeaderRow {
                     base: state.base(&turn_id, header_id, at),
                     kind: TurnHeaderKind::TurnHeader,
                     origin: TurnOrigin::UserInput,
@@ -749,9 +777,9 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                     origin_meta: None,
                     workflow_launch: None,
                     file_changes: None,
-                })));
-                let input_row_id = state.next_row_id;
-                deltas.push(row_appended(ConversationRow::UserInput(UserInputRow {
+                };
+                deltas.push(row_appended(ConversationRow::TurnHeader(header_row.clone())));
+                let input_row = UserInputRow {
                     base: state.base(&turn_id, input_id, at),
                     kind: UserInputKind::UserInput,
                     text: payload.input.clone(),
@@ -764,8 +792,14 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                     root_source_command_id: None,
                     client_id: None,
                     attachments: None,
-                })));
-                state.turn_rows = Some((turn_id, header_row_id, input_row_id));
+                };
+                let input_row_id = input_row.base.row_id.as_u64().unwrap_or(0);
+                deltas.push(row_appended(ConversationRow::UserInput(input_row)));
+                state.turn_rows = Some(LiveTurnRows {
+                    turn_id,
+                    header: header_row,
+                    input_row_id,
+                });
                 deltas.push(state_updated_delta(StatePatch {
                     control: Some(SessionControl {
                         phase: SessionPhase::Running,
@@ -792,8 +826,18 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                 let turn_id = state
                     .turn_rows
                     .as_ref()
-                    .map(|(turn_id, _, _)| turn_id.clone())
+                    .map(|turn| turn.turn_id.clone())
                     .unwrap_or_else(|| format!("turn-{}", event.seq));
+                // 推理流没有 ReasoningEnd 事件：下一个非推理 content 到达即视为思考结束，
+                // 把仍为 streaming 的思考行整行 upsert 成 complete（与 oracle 行为对齐）。
+                if !matches!(payload.kind, ModelStreamingKind::ReasoningDelta) {
+                    for row in state.reasoning_rows.values_mut() {
+                        if matches!(row.state, ReasoningState::Streaming) {
+                            row.state = ReasoningState::Complete;
+                            deltas.push(row_upserted(ConversationRow::Reasoning(row.clone())));
+                        }
+                    }
+                }
                 match payload.kind {
                     ModelStreamingKind::TextDelta => {
                         let message_id = payload
@@ -801,34 +845,31 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                             .clone()
                             .unwrap_or_else(|| "assistant".to_string());
                         let delta_text = payload.delta.clone().unwrap_or_default();
-                        match state.text_rows.get(&message_id).cloned() {
-                            Some(row_id) => {
-                                deltas.push(ConversationDelta::RowDelta(RowDeltaDelta {
-                                    op: agent_protocol::v4_delta::RowDeltaOp::RowDelta,
-                                    row_id: Number::from(row_id),
-                                    path: StreamablePath::Text,
-                                    append: delta_text,
-                                }));
-                            }
-                            None => {
-                                let row_id = state.next_row_id;
-                                state.text_rows.insert(message_id.clone(), row_id);
-                                deltas.push(row_appended(ConversationRow::AssistantText(
-                                    AssistantTextRow {
-                                        base: state.base(&turn_id, message_id.clone(), at),
-                                        kind: AssistantTextKind::AssistantText,
-                                        assistant_response_id: Some(message_id.clone()),
-                                        text: delta_text,
-                                        state: AssistantTextState::Streaming,
-                                        model: None,
-                                        feedback: None,
-                                    },
-                                )));
-                            }
+                        if let Some(row) = state.text_rows.get_mut(&message_id) {
+                            row.text.push_str(&delta_text);
+                            let row_id = row.base.row_id.as_u64().unwrap_or_default();
+                            deltas.push(ConversationDelta::RowDelta(RowDeltaDelta {
+                                op: agent_protocol::v4_delta::RowDeltaOp::RowDelta,
+                                row_id: Number::from(row_id),
+                                path: StreamablePath::Text,
+                                append: delta_text,
+                            }));
+                        } else {
+                            let row = AssistantTextRow {
+                                base: state.base(&turn_id, message_id.clone(), at),
+                                kind: AssistantTextKind::AssistantText,
+                                assistant_response_id: Some(message_id.clone()),
+                                text: delta_text,
+                                state: AssistantTextState::Streaming,
+                                model: None,
+                                feedback: None,
+                            };
+                            deltas.push(row_appended(ConversationRow::AssistantText(row.clone())));
+                            state.text_rows.insert(message_id, row);
                         }
                     }
                     // 思考过程：与 `TextDelta` 同构，但落成独立的 `Reasoning` 行。
-                    // 同一条 assistant 消息可能先 reasoning 后 text，用各自的 map 跟踪行号。
+                    // 同一条 assistant 消息可能先 reasoning 后 text，用各自的 map 跟踪行。
                     ModelStreamingKind::ReasoningDelta => {
                         let message_id = payload
                             .assistant_message_id
@@ -836,67 +877,126 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                             .unwrap_or_else(|| "assistant".to_string());
                         let delta_text = payload.delta.clone().unwrap_or_default();
                         if !delta_text.is_empty() {
-                            match state.reasoning_rows.get(&message_id).cloned() {
-                            Some(row_id) => {
+                            if let Some(row) = state.reasoning_rows.get_mut(&message_id) {
+                                row.text.push_str(&delta_text);
+                                let row_id = row.base.row_id.as_u64().unwrap_or_default();
                                 deltas.push(ConversationDelta::RowDelta(RowDeltaDelta {
                                     op: agent_protocol::v4_delta::RowDeltaOp::RowDelta,
                                     row_id: Number::from(row_id),
                                     path: StreamablePath::Text,
                                     append: delta_text,
                                 }));
-                            }
-                            None => {
-                                // row_id 由 `base()` 分配（它内部递增 next_row_id），
-                                // 这里不能提前取也不能手动再 +1——否则登记的 row_id
-                                // 与行上的不一致，后续 delta 会追加到错误行。
-                                let base = state.base(&turn_id, message_id.clone(), at);
-                                let row_id = base.row_id.as_u64().unwrap_or_default();
-                                deltas.push(row_appended(ConversationRow::Reasoning(ReasoningRow {
-                                    base,
+                            } else {
+                                let row = ReasoningRow {
+                                    base: state.base(&turn_id, message_id.clone(), at),
                                     kind: ReasoningKind::Reasoning,
                                     assistant_response_id: Some(message_id.clone()),
                                     text: delta_text,
                                     state: ReasoningState::Streaming,
                                     duration_ms: None,
-                                })));
-                                state.reasoning_rows.insert(message_id.clone(), row_id);
+                                };
+                                deltas.push(row_appended(ConversationRow::Reasoning(row.clone())));
+                                state.reasoning_rows.insert(message_id, row);
                             }
                         }
+                    }
+                    ModelStreamingKind::ToolInputStart => {
+                        if let (Some(tool_call_id), Some(tool_name)) =
+                            (&payload.tool_call_id, &payload.tool_name)
+                        {
+                            if !state.tool_rows.contains_key(tool_call_id) {
+                                let row = ToolCallRow {
+                                    base: state.base(&turn_id, format!("{tool_call_id}:row"), at),
+                                    kind: ToolCallKind::ToolCall,
+                                    assistant_response_id: payload.assistant_message_id.clone(),
+                                    tool_call_id: tool_call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    status: ToolCallStatus::InputStreaming,
+                                    input_text: String::new(),
+                                    input: None,
+                                    cua_app: None,
+                                    output: None,
+                                    display: None,
+                                    error: None,
+                                    progress: None,
+                                    output_preview: None,
+                                    approval_interaction_id: None,
+                                    backgrounded: None,
+                                    work_id: None,
+                                    started_at: Some(Number::from(at)),
+                                    ended_at: None,
+                                };
+                                deltas.push(row_appended(ConversationRow::ToolCall(row.clone())));
+                                state.tool_rows.insert(tool_call_id.clone(), row);
+                            }
+                        }
+                    }
+                    ModelStreamingKind::ToolInputDelta => {
+                        if let Some(tool_call_id) = &payload.tool_call_id {
+                            let delta_text = payload.delta.clone().unwrap_or_default();
+                            if !delta_text.is_empty() {
+                                if let Some(row) = state.tool_rows.get_mut(tool_call_id) {
+                                    row.input_text.push_str(&delta_text);
+                                    let row_id = row.base.row_id.as_u64().unwrap_or_default();
+                                    deltas.push(ConversationDelta::RowDelta(RowDeltaDelta {
+                                        op: agent_protocol::v4_delta::RowDeltaOp::RowDelta,
+                                        row_id: Number::from(row_id),
+                                        path: StreamablePath::InputText,
+                                        append: delta_text,
+                                    }));
+                                }
+                            }
                         }
                     }
                     ModelStreamingKind::ToolCall => {
                         if let (Some(tool_call_id), Some(tool_name)) =
                             (&payload.tool_call_id, &payload.tool_name)
                         {
-                            let row_id = state.next_row_id;
-                            state.tool_rows.insert(tool_call_id.clone(), row_id);
-                            deltas.push(row_appended(ConversationRow::ToolCall(ToolCallRow {
-                                base: state.base(&turn_id, format!("{tool_call_id}:row"), at),
-                                kind: ToolCallKind::ToolCall,
-                                assistant_response_id: payload.assistant_message_id.clone(),
-                                tool_call_id: tool_call_id.clone(),
-                                tool_name: tool_name.clone(),
-                                status: ToolCallStatus::InputStreaming,
-                                input_text: payload
-                                    .input
-                                    .as_ref()
-                                    .map(|input| input.to_string())
-                                    .unwrap_or_default(),
-                                input: payload.input.clone(),
-                                cua_app: None,
-                                output: None,
-                                display: None,
-                                error: None,
-                                progress: None,
-                                output_preview: None,
-                                approval_interaction_id: None,
-                                backgrounded: None,
-                                work_id: None,
-                                started_at: Some(Number::from(at)),
-                                ended_at: None,
-                            })));
+                            let input_text = payload
+                                .input
+                                .as_ref()
+                                .map(|input| input.to_string())
+                                .unwrap_or_default();
+                            if let Some(row) = state.tool_rows.get_mut(tool_call_id) {
+                                row.tool_name = tool_name.clone();
+                                row.input_text = input_text;
+                                row.input = payload.input.clone();
+                                row.status = ToolCallStatus::InputStreaming;
+                                if row.assistant_response_id.is_none() {
+                                    row.assistant_response_id =
+                                        payload.assistant_message_id.clone();
+                                }
+                                let updated = row.clone();
+                                deltas.push(row_upserted(ConversationRow::ToolCall(updated)));
+                            } else {
+                                let row = ToolCallRow {
+                                    base: state.base(&turn_id, format!("{tool_call_id}:row"), at),
+                                    kind: ToolCallKind::ToolCall,
+                                    assistant_response_id: payload.assistant_message_id.clone(),
+                                    tool_call_id: tool_call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    status: ToolCallStatus::InputStreaming,
+                                    input_text,
+                                    input: payload.input.clone(),
+                                    cua_app: None,
+                                    output: None,
+                                    display: None,
+                                    error: None,
+                                    progress: None,
+                                    output_preview: None,
+                                    approval_interaction_id: None,
+                                    backgrounded: None,
+                                    work_id: None,
+                                    started_at: Some(Number::from(at)),
+                                    ended_at: None,
+                                };
+                                deltas.push(row_appended(ConversationRow::ToolCall(row.clone())));
+                                state.tool_rows.insert(tool_call_id.clone(), row);
+                            }
                         }
                     }
+                    // ToolInputEnd / Start / Finish / Error 等：没有行字段变化，
+                    // 仍被 seq 区间覆盖（不单独成帧，但不制造空洞）。
                     _ => {}
                 }
             }
@@ -905,17 +1005,14 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
             if let Ok(Some(payload)) = event.payload_as::<ToolUpdatedPayload>() {
                 match payload {
                     ToolUpdatedPayload::Started(started) => {
-                        if let Some(row_id) =
-                            state.tool_rows.get(&started.call.tool_call_id).cloned()
-                        {
-                            deltas.push(row_upserted_tool(
-                                row_id,
-                                started.call.tool_call_id.clone(),
-                                started.tool_name.clone().unwrap_or_default(),
-                                ToolCallStatus::Running,
-                                None,
-                                None,
-                            ));
+                        if let Some(row) = state.tool_rows.get_mut(&started.call.tool_call_id) {
+                            if let Some(tool_name) = &started.tool_name {
+                                row.tool_name = tool_name.clone();
+                            }
+                            row.status = ToolCallStatus::Running;
+                            row.started_at = Some(Number::from(at));
+                            let updated = row.clone();
+                            deltas.push(row_upserted(ConversationRow::ToolCall(updated)));
                         }
                     }
                     ToolUpdatedPayload::Result(result) => {
@@ -926,34 +1023,34 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        if let Some(row_id) =
-                            state.tool_rows.get(&result.call.tool_call_id).cloned()
-                        {
-                            deltas.push(row_upserted_tool(
-                                row_id,
-                                result.call.tool_call_id.clone(),
-                                result.tool_name.clone().unwrap_or_default(),
-                                ToolCallStatus::Success,
-                                Some(ToolOutput {
-                                    text,
-                                    display: result.result.extra.get("display").cloned(),
-                                    truncated: None,
-                                }),
-                                None,
-                            ));
+                        if let Some(row) = state.tool_rows.get_mut(&result.call.tool_call_id) {
+                            if let Some(tool_name) = &result.tool_name {
+                                row.tool_name = tool_name.clone();
+                            }
+                            row.status = ToolCallStatus::Success;
+                            row.ended_at = Some(Number::from(at));
+                            row.output = Some(ToolOutput {
+                                text,
+                                display: result.result.extra.get("display").cloned(),
+                                truncated: None,
+                            });
+                            let updated = row.clone();
+                            deltas.push(row_upserted(ConversationRow::ToolCall(updated)));
                         }
                     }
                     ToolUpdatedPayload::Error(error) => {
-                        if let Some(row_id) = state.tool_rows.get(&error.call.tool_call_id).cloned()
-                        {
-                            deltas.push(row_upserted_tool(
-                                row_id,
-                                error.call.tool_call_id.clone(),
-                                error.tool_name.clone().unwrap_or_default(),
-                                ToolCallStatus::Error,
-                                None,
-                                Some(error.error.message.clone()),
-                            ));
+                        if let Some(row) = state.tool_rows.get_mut(&error.call.tool_call_id) {
+                            if let Some(tool_name) = &error.tool_name {
+                                row.tool_name = tool_name.clone();
+                            }
+                            row.status = ToolCallStatus::Error;
+                            row.ended_at = Some(Number::from(at));
+                            row.error = Some(ToolCallError {
+                                code: "TOOL_EXECUTION_FAILED".to_string(),
+                                message: error.error.message.clone(),
+                            });
+                            let updated = row.clone();
+                            deltas.push(row_upserted(ConversationRow::ToolCall(updated)));
                         }
                     }
                     _ => {}
@@ -963,21 +1060,32 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
         SessionEventType::TurnCompleted => {
             if let Ok(Some(payload)) = event.payload_as::<TurnCompletedPayload>() {
                 let interrupted = payload.result_type == TurnResultType::Cancelled;
-                if let Some((turn_id, header_row_id, _)) = state.turn_rows.clone() {
-                    deltas.push(row_upserted_turn_header(
-                        header_row_id,
-                        &turn_id,
-                        if interrupted {
-                            TurnState::CompletedInterrupted
-                        } else {
-                            TurnState::CompletedSuccess
-                        },
+                if let Some(turn) = state.turn_rows.clone() {
+                    let mut header = turn.header;
+                    header.state = if interrupted {
+                        TurnState::CompletedInterrupted
+                    } else {
+                        TurnState::CompletedSuccess
+                    };
+                    header.ended_at = Some(Number::from(at));
+                    header.active_ms = Some(Number::from(
+                        at.saturating_sub(header.started_at.as_i64().unwrap_or(at))
+                            .max(0),
                     ));
+                    deltas.push(row_upserted(ConversationRow::TurnHeader(header)));
                 }
-                for row_id in state.text_rows.values().cloned().collect::<Vec<_>>() {
-                    deltas.push(row_upserted_assistant_complete(row_id));
+                // 整行 upsert 必须带完整正文：UI 的 row.upserted 是整行替换。
+                for row in state.text_rows.values_mut() {
+                    row.state = AssistantTextState::Complete;
+                    deltas.push(row_upserted(ConversationRow::AssistantText(row.clone())));
                 }
                 state.text_rows.clear();
+                for row in state.reasoning_rows.values_mut() {
+                    row.state = ReasoningState::Complete;
+                    deltas.push(row_upserted(ConversationRow::Reasoning(row.clone())));
+                }
+                state.reasoning_rows.clear();
+                state.tool_rows.clear();
                 state.turn_rows = None;
                 deltas.push(state_updated_delta(StatePatch {
                     control: Some(SessionControl {
@@ -999,12 +1107,15 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
             }
         }
         SessionEventType::TurnFailed => {
-            if let Some((turn_id, header_row_id, _)) = state.turn_rows.clone() {
-                deltas.push(row_upserted_turn_header(
-                    header_row_id,
-                    &turn_id,
-                    TurnState::Failed,
+            if let Some(turn) = state.turn_rows.clone() {
+                let mut header = turn.header;
+                header.state = TurnState::Failed;
+                header.ended_at = Some(Number::from(at));
+                header.active_ms = Some(Number::from(
+                    at.saturating_sub(header.started_at.as_i64().unwrap_or(at))
+                        .max(0),
                 ));
+                deltas.push(row_upserted(ConversationRow::TurnHeader(header)));
             }
             state.turn_rows = None;
             // 失败必须带出可读原因：UI 的 composerError 只读 `control.lastError`，
@@ -1119,98 +1230,6 @@ fn state_updated_delta(patch: StatePatch) -> ConversationDelta {
     ConversationDelta::StateUpdated(Box::new(StateUpdatedDelta {
         op: agent_protocol::v4_delta::StateUpdatedOp::StateUpdated,
         patch,
-    }))
-}
-
-fn row_upserted_tool(
-    row_id: u64,
-    tool_call_id: String,
-    tool_name: String,
-    status: ToolCallStatus,
-    output: Option<ToolOutput>,
-    error_message: Option<String>,
-) -> ConversationDelta {
-    row_upserted(ConversationRow::ToolCall(ToolCallRow {
-        base: RowBase {
-            row_id: Number::from(row_id),
-            turn_id: String::new(),
-            entity_id: None,
-            product_turn_id: None,
-            visibility: None,
-            created_at: Number::from(0i64),
-            created_at_seq: Number::from(0i64),
-            actions: Some(agent_protocol::v4_rows::RowActions::default()),
-        },
-        kind: ToolCallKind::ToolCall,
-        assistant_response_id: None,
-        tool_call_id,
-        tool_name,
-        status,
-        input_text: String::new(),
-        input: None,
-        cua_app: None,
-        output,
-        display: None,
-        error: error_message.map(|message| agent_protocol::v4_rows::ToolCallError {
-            code: "TOOL_EXECUTION_FAILED".to_string(),
-            message,
-        }),
-        progress: None,
-        output_preview: None,
-        approval_interaction_id: None,
-        backgrounded: None,
-        work_id: None,
-        started_at: None,
-        ended_at: None,
-    }))
-}
-
-fn row_upserted_turn_header(row_id: u64, turn_id: &str, state: TurnState) -> ConversationDelta {
-    row_upserted(ConversationRow::TurnHeader(TurnHeaderRow {
-        base: RowBase {
-            row_id: Number::from(row_id),
-            turn_id: turn_id.to_string(),
-            entity_id: None,
-            product_turn_id: None,
-            visibility: None,
-            created_at: Number::from(0i64),
-            created_at_seq: Number::from(0i64),
-            actions: Some(agent_protocol::v4_rows::RowActions::default()),
-        },
-        kind: TurnHeaderKind::TurnHeader,
-        origin: TurnOrigin::UserInput,
-        execution_kind: None,
-        source_command_id: None,
-        history_round_count: None,
-        state,
-        started_at: Number::from(0i64),
-        ended_at: None,
-        active_ms: None,
-        work_segments: None,
-        origin_meta: None,
-        workflow_launch: None,
-        file_changes: None,
-    }))
-}
-
-fn row_upserted_assistant_complete(row_id: u64) -> ConversationDelta {
-    row_upserted(ConversationRow::AssistantText(AssistantTextRow {
-        base: RowBase {
-            row_id: Number::from(row_id),
-            turn_id: String::new(),
-            entity_id: None,
-            product_turn_id: None,
-            visibility: None,
-            created_at: Number::from(0i64),
-            created_at_seq: Number::from(0i64),
-            actions: Some(agent_protocol::v4_rows::RowActions::default()),
-        },
-        kind: AssistantTextKind::AssistantText,
-        assistant_response_id: None,
-        text: String::new(),
-        state: AssistantTextState::Complete,
-        model: None,
-        feedback: None,
     }))
 }
 
@@ -1657,10 +1676,31 @@ mod tests {
         let state = LiveDeltaState::from_snapshot_rows(total, &rows);
         assert_eq!(state.next_row_id, total + 1);
         // 两个 assistant 文本行都登记到 messageId，后续 delta 复用而不是新建。
-        assert_eq!(state.text_rows.get("msg_2").copied(), Some(3));
-        assert_eq!(state.text_rows.get("msg_4").copied(), Some(6));
-        assert_eq!(state.tool_rows.get("call_live").copied(), Some(7));
-        assert_eq!(state.turn_rows, Some(("msg_3".to_string(), 4, 5)));
+        assert_eq!(
+            state
+                .text_rows
+                .get("msg_2")
+                .and_then(|row| row.base.row_id.as_u64()),
+            Some(3)
+        );
+        assert_eq!(
+            state
+                .text_rows
+                .get("msg_4")
+                .and_then(|row| row.base.row_id.as_u64()),
+            Some(6)
+        );
+        assert_eq!(
+            state
+                .tool_rows
+                .get("call_live")
+                .and_then(|row| row.base.row_id.as_u64()),
+            Some(7)
+        );
+        let turn = state.turn_rows.as_ref().expect("turn rows");
+        assert_eq!(turn.turn_id, "msg_3");
+        assert_eq!(turn.header.base.row_id.as_u64(), Some(4));
+        assert_eq!(turn.input_row_id, 5);
     }
 }
 
