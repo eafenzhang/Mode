@@ -322,6 +322,8 @@ impl InprocessState {
                     lan_host: lan_host.clone(),
                     mode_builtin_provider_config_path: mode_builtin_provider_config_path.clone(),
                     remote_scope_out: None,
+                    // 纯判定不构造频道，不需要共享回执表。
+                    pending_interactions: None,
                 },
             );
             if !constructible {
@@ -567,6 +569,12 @@ fn build_server(
                 let _ = out.send(frame);
             })
         }),
+        // 审批待回执表：plugin-management 与 mode-agent 共用同一张（§5.9g）。
+        // 两者共用同一条 AgentControlClient，各自 new 会让审批请求落在 A 的表、
+        // 回执从 B 的表查——工具静默不执行（真机缺陷）。
+        pending_interactions: Some(StdArc::new(
+            host_channels::mode_agent_interactions::PendingInteractions::new(),
+        )),
     };
     for name in owned {
         match build_channel(name, &options) {

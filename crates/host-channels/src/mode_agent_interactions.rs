@@ -62,11 +62,22 @@ pub struct PendingEntry {
 #[derive(Default)]
 pub struct PendingInteractions {
     entries: Mutex<HashMap<InteractionKey, PendingInteraction>>,
+    /// 请求处理器是否已注册（去重）。多个频道共享同一张表时只能挂一个
+    /// `interaction_request_handler`——否则「谁先处理」取决于构造顺序
+    /// （见 agent-c4-contract.md §5.9g）。
+    handler_registered: std::sync::atomic::AtomicBool,
 }
 
 impl PendingInteractions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 申请注册请求处理器；只有第一次返回 `true`（§5.9g）。
+    pub fn register_handler_once(&self) -> bool {
+        !self
+            .handler_registered
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 登记一条待回执交互；返回 `true` 表示这是新交互（应当广播给 UI）。

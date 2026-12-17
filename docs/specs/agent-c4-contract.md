@@ -1042,6 +1042,39 @@ UI 弹出审批框；批准后该数组变空且工具继续执行。
 **验收**：审批弹窗点「允许」后，工具真的执行（`tool_usage.status` 变
 `completed`、目标文件出现），turn 正常收尾。
 
+### 5.9g 审批请求与回执必须落在同一张待回执表（2026-12-17）
+
+**背景（P0 缺陷，§5.9f 的真实成因）**：弹窗出现、点「允许」后工具静默不执行。
+诊断日志（写文件，因为 Tauri 侧 `eprintln` 不进日志）显示：
+
+```
+HANDLER session=sess_...        ← 审批请求到达，已插入某张 pending 表
+type=ResolveInteraction pending=0   ← 回执到达时，另一张 pending 表是空的
+```
+
+根因：`assembly.rs` 的 `build_channel` 为 `PLUGIN_MANAGEMENT_CHANNEL` 与
+`MODE_AGENT_CHANNEL` **各构造了一个 `ModeAgentChannel`**，每个实例在自己的
+`ModeAgentChannel::new` 里 `PendingInteractions::new()` 并向同一个
+`AgentControlClient` 注册一个 `interaction_request_handler`。
+`push_request_handler` 是链式的（前一个返回 `Deferred` 就短路），所以
+**先注册的 plugin-management 实例接住了审批请求**，把条目插进它自己的表；
+而处理 `resolveInteraction` 命令的是 mode-agent 频道那个实例，
+它的表永远为空 → `take_entry` 未命中 → 回执被当成「晚到/重复」纯转发，
+agent 侧等到超时按 `denied` 处理。
+
+**规则**：
+
+- 一个 `AgentControlClient`（= 一条 agent 连接）只允许有**一个**
+  `PendingInteractions`。多个频道需要它时必须共享同一个 `Arc`，不能各自 `new()`。
+- 实现方式：`build_channel` 在装配期创建一个 `Arc<PendingInteractions>`，
+  传给所有会构造 `ModeAgentChannel` 的分支（当前是 `plugin-management` 与
+  `mode-agent`）；`ModeAgentChannel::new` 改为接收该 `Arc`，不再内部创建。
+- 审批 handler 只注册一次（由第一个构造的实例注册，指向共享表）——
+  链式短路因此不再影响正确性。
+
+**验收**：审批点「允许」后 `tool_usage.status` 变 `completed`、目标文件出现；
+诊断日志里 `HANDLER` 与 `ResolveInteraction` 两行的 `pending` 计数一致（回执前 >0）。
+
 ### 5.10 T6 补齐：Todo 与 Plan 工具（2026-11-20 黑盒观察）
 
 oracle 工具声明逐字（`TodoWrite`/`TodoRead`/`ExitPlanMode`）：

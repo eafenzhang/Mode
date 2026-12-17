@@ -99,6 +99,15 @@ pub struct ChannelAssemblyOptions {
     /// 回帧必须带前缀才能被页面侧按 scope 解复用。`None` 时 attach 显式报错
     /// （connect/dispose 等其余方法不受影响）。
     pub remote_scope_out: Option<crate::remote_lan::ScopedOutSink>,
+    /// 审批待回执表（`plugin-management` 与 `mode-agent` **共用**，§5.9g）。
+    ///
+    /// 两者共用同一条 `AgentControlClient`，各自 `new()` 会让审批请求落在 A 的表、
+    /// 回执从 B 的表查——永远查不到，工具静默不执行。装配方在
+    /// `ChannelAssemblyOptions` 里持有唯一实例，`build_channel` 逐频道构造时只传引用。
+    ///
+    /// `None` 时各频道自建（旧行为）：单测与 `build_channel` 的独立调用不强制装配方
+    /// 提供，但**生产装配必须设置**，否则退回 §5.9g 的缺陷。
+    pub pending_interactions: Option<Arc<crate::mode_agent_interactions::PendingInteractions>>,
 }
 
 impl ChannelAssemblyOptions {
@@ -107,6 +116,20 @@ impl ChannelAssemblyOptions {
             on_shell_log(message);
         }
     }
+}
+
+/// 审批待回执表：装配方给了共享实例就用它，否则由频道自建（§5.9g）。
+///
+/// 生产装配（桌面壳 / server-mode）都会设置 `pending_interactions`，保证
+/// `plugin-management` 与 `mode-agent` 落在同一张表；只有单测直接调
+/// `build_channel` 时才走自建分支。
+fn pending_interactions_for(
+    options: &ChannelAssemblyOptions,
+) -> Arc<crate::mode_agent_interactions::PendingInteractions> {
+    options
+        .pending_interactions
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::mode_agent_interactions::PendingInteractions::new()))
 }
 
 /// 单频道构造（与 inprocess `build_server` 各分支体逐行等价）。
@@ -521,6 +544,7 @@ pub fn build_channel(name: &str, options: &ChannelAssemblyOptions) -> Option<Arc
             let agent = Arc::new(ModeAgentChannel::new(
                 Arc::clone(control),
                 data_root.join(".mode").join("plugin-workspace"),
+                pending_interactions_for(options),
             ));
             Arc::new(PluginManagementChannel::new(agent)) as Arc<dyn ServerChannel>
         }),
@@ -530,6 +554,7 @@ pub fn build_channel(name: &str, options: &ChannelAssemblyOptions) -> Option<Arc
             Arc::new(ModeAgentChannel::new(
                 Arc::clone(control),
                 data_root.join(".mode").join("plugin-workspace"),
+                pending_interactions_for(options),
             )) as Arc<dyn ServerChannel>
         }),
         AGENT_HEALTH_CHANNEL => options.agent_control.as_ref().map(|control| {

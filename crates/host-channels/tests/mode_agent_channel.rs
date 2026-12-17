@@ -14,6 +14,8 @@ fn channel() -> ModeAgentChannel {
     ModeAgentChannel::new(
         Arc::new(AgentControlClient::new(Arc::new(registry))),
         std::env::temp_dir().join("mode-agent-health-test-workspace"),
+        // 单测单实例，自建即可（生产装配由 ChannelAssemblyOptions 共享，§5.9g）。
+        Arc::new(host_channels::mode_agent_interactions::PendingInteractions::new()),
     )
 }
 

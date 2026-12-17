@@ -296,6 +296,11 @@ async fn bridge_host_socket(socket: WebSocket, deps: WsHostDeps, client_id: Opti
             mode_builtin_provider_config_path: None,
             // server-mode 的 /ws/host 不承载 remote attach（那是桌面 Host 的事）。
             remote_scope_out: None,
+            // 审批待回执表：plugin-management 与 mode-agent 必须共用同一张
+            // （§5.9g），否则审批回执查不到条目、工具静默不执行。
+            pending_interactions: Some(std::sync::Arc::new(
+                host_channels::mode_agent_interactions::PendingInteractions::new(),
+            )),
         },
     );
     let outbound = tokio::spawn(async move {

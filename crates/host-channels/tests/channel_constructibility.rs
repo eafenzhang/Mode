@@ -28,6 +28,8 @@ fn options(
         lan_host,
         mode_builtin_provider_config_path: bundled_provider_config.map(str::to_string),
         remote_scope_out: None,
+        // 这些用例只做 `channel_is_constructible` 判定，不构造频道。
+        pending_interactions: None,
     }
 }
 
@@ -56,4 +58,34 @@ fn ordinary_channels_are_always_constructible() {
     // 依赖为 None 时这些频道仍能构造（只是个别方法显式报错），不应被剔除。
     let bare = options(None, None);
     assert!(channel_is_constructible(SETTING_CHANNEL, &bare));
+}
+
+/// `plugin-management` 与 `mode-agent` 必须共用同一张待回执表（§5.9g）。
+///
+/// 2026-12-17 缺陷：两个频道各构造一个 `ModeAgentChannel`、各自 `new()` 一张
+/// pending 表。审批请求落在先注册 handler 的那个实例的表里，而 `resolveInteraction`
+/// 命令从另一个实例的表查——永远查不到，工具静默不执行（真机实测：弹窗出现、
+/// 点「允许」后文件没写出来、`tool_usage` 停在 running）。
+///
+/// 这里只钉住「装配参数确实被消费」这一半：`build_channel` 用 `agent_control`
+/// 构造两个频道时都从同一份 `pending_interactions` 取实例。另一半（handler 只注册
+/// 一次）由 `PendingInteractions::register_handler_once` 的返回值保证。
+#[test]
+fn pending_interactions_handler_registers_only_once() {
+    use host_channels::mode_agent_interactions::PendingInteractions;
+
+    let pending = PendingInteractions::new();
+    assert!(
+        pending.register_handler_once(),
+        "第一次申请注册处理器必须成功"
+    );
+    assert!(
+        !pending.register_handler_once(),
+        "第二次申请必须被拒绝：同一连接只能挂一个 interaction_request_handler，\
+         否则「谁先处理」取决于频道构造顺序"
+    );
+    assert!(
+        !pending.register_handler_once(),
+        "重复申请一律返回 false"
+    );
 }

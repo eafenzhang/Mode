@@ -208,19 +208,32 @@ pub struct ModeAgentChannel {
 }
 
 impl ModeAgentChannel {
-    pub fn new(control: Arc<AgentControlClient>, management_workspace: std::path::PathBuf) -> Self {
-        let pending_interactions = Arc::new(
-            crate::mode_agent_interactions::PendingInteractions::new(),
-        );
-        // 审批 handler 在**构造时**装上，不等任何订阅事件：
-        // agent 的 `interaction/requestPermission` 会在用户第一次点工具时到达，
-        // 那时若还没有 handler，协议层回 -32601 → agent 一律 deny（用户看不到弹窗）。
-        // 广播口暂无订阅者时 `emit` 返回 false，pending 仍保留等 renderer 挂上。
-        let pending_for_handler = Arc::clone(&pending_interactions);
-        control.push_request_handler(crate::mode_agent_interactions::interaction_request_handler(
-            pending_for_handler,
-            |_payload| false,
-        ));
+    /// 构造频道。
+    ///
+    /// `pending_interactions` 必须由装配方**共享**传入，不能在这里 `new()`：
+    /// `plugin-management` 与 `mode-agent` 两个频道共用同一条 `AgentControlClient`，
+    /// 各自建表会让「审批请求落在谁的请求处理器上」与「哪个频道处理
+    /// `resolveInteraction`」分属两张表——回执永远查不到条目，工具静默不执行
+    /// （真机缺陷，见 agent-c4-contract.md §5.9g）。
+    pub fn new(
+        control: Arc<AgentControlClient>,
+        management_workspace: std::path::PathBuf,
+        pending_interactions: Arc<crate::mode_agent_interactions::PendingInteractions>,
+    ) -> Self {
+        // 审批 handler 只在**首次**装配时注册（`register_handler_once` 用原子位去重）。
+        //
+        // 为什么必须去重：`push_request_handler` 是链式的，前一个返回 `Deferred`
+        // 就短路；两个实例各注册一次虽然插的是同一张表，但会让「哪个 handler
+        // 先处理」依赖构造顺序。只注册一次，语义与顺序无关。
+        if pending_interactions.register_handler_once() {
+            let pending_for_handler = Arc::clone(&pending_interactions);
+            control.push_request_handler(
+                crate::mode_agent_interactions::interaction_request_handler(
+                    pending_for_handler,
+                    |_payload| false,
+                ),
+            );
+        }
         Self {
             control,
             management_workspace,
