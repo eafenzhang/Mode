@@ -12,9 +12,9 @@ renderer（WebView）
  │ 页面内 MessageChannel（注入桥 bridge.ts 转交）           bridge.ts:88-96
  ▼
 Tauri host_send/host_recv（长轮询）                         host.rs:409-444
- │ InprocessState::decide 三路：Local / Dropped / Forward   inprocess.rs:182-205
- ├─ Local  → 壳内 ChannelServer（base + scope 复用）        inprocess.rs:229-279
- └─ Forward/Control → Node Host sidecar stdin（逐字节）     host.rs:419-430
+ │ InprocessState::decide 三路：Local / Dropped / Forward   inprocess.rs
+ ├─ Local  → 壳内 ChannelServer（仅 base，无 scope）         inprocess.rs
+ └─ Forward/Control → Node Host sidecar stdin（逐字节）     host.rs
       ▼
 host-standalone（Node）：stdoutGuard + stdioFrames 帧装配    host-standalone/index.ts:73-156
 ```
@@ -22,8 +22,9 @@ host-standalone（Node）：stdoutGuard + stdioFrames 帧装配    host-standalo
 - 开关 `MODE_HOST_INPROCESS_CHANNELS` 启动期一次性决定，为空 = 纯转发（inprocess.rs:44,105-116）。
 - 白名单 25 个频道（inprocess.rs:72-101）；`mode-agent` 虽在白名单但按 S2 默认不注册。
 - `host` 诊断频道**永不接管**（看门狗 `host.ping` 测的是 Node Host，搬进壳等于测壳自己）。
-- 壳内 scoped 服务面已实现：控制帧归 Node，`LocalScopeRegistry` 登记，按 scope 惰性建
-  `ChannelServer`，回帧加 `0xFF+scopeId` 前缀（rpc-host/scope_registry.rs、rpc-wire/scope）。
+- **壳内只服务 base 帧（2026-12-17 修正）**：`FrameRouter::base_scope_only` 保证带
+  `0xFF+scopeId` 前缀的 scoped 帧一律 `Forward` 给 Node Host；`scope-ready` /
+  `scope-detach` 控制帧同样归 Node。理由见 §4。
 
 ## 2. 裁决 1：帧层流控 = 有界队列背压 + V4 连接级流控；不引入 ACK 水位
 
@@ -62,16 +63,34 @@ host-standalone（Node）：stdoutGuard + stdioFrames 帧装配    host-standalo
 - 默认集含 `agent-health`（只读健康面，已接线）；不含 `host`（永不接管）。
 - 回滚路径不变：`none` / 列出部分频道 / 清空重启。
 
-## 4. 裁决 3：scoped attachment 的对拍收口
+## 4. 裁决 3：scoped 帧一律归 Node Host（2026-12-17 修正）
 
-壳内 scoped 路由/登记/回帧前缀已有单测（rpc-host/tests/router.rs 7 条、
-host-channels/tests/pipeline.rs 3 条）。本文补齐的缺口：
+**缺陷（真机：远程连接选目录显示本机文件夹）**：此前壳用 `FrameRouter::new`
+（`allow_scoped = true`）并在 `decide_route` 中把已挂接 scope 上、频道名命中
+inprocess owned 列表的请求交给本地 `ChannelServer` 应答。但 scoped 端口是
+**远端工作区** session 的专属通道（Node Host `remote.attach` 创建 scope，
+scoped `ChannelServer` 上注册的是 `registry.resolveScopedServices(scope)` 即
+远端 host 的服务代理）。壳内频道读的是本机 `data_root`、本机文件系统和本机
+Agent runtime：`file` / `system` 被本地应答后，`systemService.info()` /
+`fileService.readdir()` 返回本机 homedir 与目录列表，目录选择步骤因此显示
+本机文件夹；`git` / `terminal` / `mode-agent` 等同样会答成「远端路径 + 本机
+执行」。Node Host 的远端代理永远收不到这些帧。
 
-- **本地 scoped 端到端**（pipeline.rs）：`scope-ready` 登记 → scoped 请求 → 本地
-  `ChannelServer` 处理 → 回帧带 `0xFF+scopeId` 前缀 → detach 后同 scope 请求回落转发。
-- **真机项**（需真实 remote attach，留在 §6 清单）：SSH/WSL 会话内发起 attach →
-  scope-ready 由 Node 发放 → 壳内频道在 scope 上应答 → detach 清理；换代（Host 重启）
-  后 base+scope 一并 dispose。
+**规则**：
+
+1. 壳内 `InprocessState` 只用 `FrameRouter::base_scope_only(owned)`：只有
+   `scope_id == None` 的 base 帧可以进入本地 `ChannelServer`。
+2. 任意带 `0xFF+scopeId` 的帧（无论频道是否在 owned 名单、scope 是否已
+   ready）一律逐字节 `Forward` 给 Node Host。
+3. `scope-ready` / `scope-detach` 控制帧同样 `Forward`；壳不再维护本地
+   `LocalScopeRegistry`，`scope_id` 永远不进入壳内 `RouteDecision::Local`。
+4. 远端 scoped 服务的正确所有者是 Node Host 的 scoped `ChannelServer`
+   （`remote.attach` → `resolveScopedServices` → 远端 host 频道）。
+
+**为什么不「只在 scope 上复用本地服务面」**：`buildRemoteWorkspaceSessionServices`
+把 `file` / `system` / `git` / `terminal` / `mode-agent` / `skills` / `hooks` 等
+覆盖为 scoped 端口上的远端代理；这些频道的全部语义都是远端机器事实。本地
+inprocess 只有 base 连接的本地 workspace 需要它。
 
 ## 5. 默认翻转（已执行 2026-11-21；本节清单转为翻转后的回归验证）
 
@@ -89,7 +108,7 @@ host-channels/tests/pipeline.rs 3 条）。本文补齐的缺口：
 | 3 | `mcp-sync` 真机验收（listWorkspaceMcpServerStatuses 词源） | ⬜ |
 | 4 | `hooks` 真机验收（load/save/grant 转发） | ⬜ |
 | 5 | `agent-health` 真机验收（只读健康快照） | ⬜ |
-| 6 | 远程 scope 用例（§4 真机项，SSH 或 WSL 一条即可） | ⬜ |
+| 6 | 远程 scope 用例（SSH 或 WSL 一条即可）：远程目录选择显示远端目录，`file`/`system`/`git`/`terminal`/`mode-agent` 全部命中远端 host | 🔧 2026-12-17 修复路由，待真机复验 |
 | 7 | `MODE_HOST_INPROCESS_CHANNELS=default` 整机回归（启动/换代/退出无孤儿） | ⬜ |
 
 全绿后的翻转改动：`resolve_channel_requests(None)` 返回默认集（一行），回滚 = `none`。
@@ -100,4 +119,6 @@ host-channels/tests/pipeline.rs 3 条）。本文补齐的缺口：
    inprocess.rs 单测钉住。
 2. 队列饱和→恢复：256 帧填满后 `push_local_frame` 阻塞；消费后完成且 FIFO 保序——
    host_lifecycle.rs 对拍测试。
-3. 本地 scoped 端到端：登记 → scoped 请求本地应答 → 回帧带前缀——pipeline.rs 用例。
+3. scoped 帧不落本地：owned 频道（`file`/`system`/…）的 scoped 请求恒为
+   `FrameRoute::Legacy` / `RouteDecision::Forward`，base 请求仍为本地——
+   inprocess.rs 单测 + host-channels/tests/pipeline.rs 用例。

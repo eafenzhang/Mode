@@ -93,11 +93,12 @@ async fn scoped_requests_stay_with_the_node_host() {
 }
 
 #[tokio::test]
-async fn local_scope_serves_scoped_requests_and_wraps_replies() {
-    // W2 scoped attachment 对拍（spec docs/specs/w2-transport-cutover.md §4）：
-    // scope-ready 登记后，同一 scope 上的请求由本地 ChannelServer 应答，回帧
-    // 经 registry.wrap_response 加 `0xFF+scopeId` 前缀；detach 后登记表不再包装
-    // （未挂接 scope 的回落转发门禁在壳侧 decide_route，见 inprocess.rs）。
+async fn local_scope_primitives_work_without_changing_shell_routing() {
+    // 底层原语覆盖：`FrameRouter::new` + `ChannelServer` + `LocalScopeRegistry.wrap_response`
+    // 能为本地 scope 组装带 `0xFF+scopeId` 前缀的应答。
+    // 注意：Tauri 产品壳不使用这套本地 scoped 服务面——`InprocessState` 用
+    // `FrameRouter::base_scope_only`，scoped 帧一律转发 Node Host（spec
+    // docs/specs/w2-transport-cutover.md §4：远端目录选择必须显示远端目录）。
     use rpc_host::LocalScopeRegistry;
     use rpc_wire::{DecodedFrame, decode_scope_frame};
 
@@ -117,10 +118,8 @@ async fn local_scope_serves_scoped_requests_and_wraps_replies() {
     let router = FrameRouter::new([MEMORY_CHANNEL]);
     let mut scopes = LocalScopeRegistry::new();
 
-    // 模拟页面桥：attach 发起后，Node Host 下发 scope-ready 控制帧 → 壳登记。
     scopes.attach(9);
 
-    // scoped 请求 → 本地应答。
     let scoped = encode_scoped_frame(9, &list_frame(21)).expect("编码 scoped 帧");
     let payload = match router.route(&scoped) {
         FrameRoute::Local {
@@ -137,7 +136,6 @@ async fn local_scope_serves_scoped_requests_and_wraps_replies() {
         .expect("等回帧超时")
         .expect("出站通道关闭");
 
-    // 回帧按 scope 包装：0xFF+scopeId 前缀，内层仍是该请求的应答。
     let wrapped = scopes.wrap_response(9, &response).expect("scope 已登记");
     match decode_scope_frame(&wrapped).expect("包装帧可解码") {
         DecodedFrame::Scoped { scope_id, payload } => {
@@ -152,8 +150,6 @@ async fn local_scope_serves_scoped_requests_and_wraps_replies() {
         other => panic!("期望 Scoped 帧，实际 {other:?}"),
     }
 
-    // detach 后登记表不再包装：回落转发的门禁由壳侧 decide_route 施加
-    // （路由层只按频道名分流，不感知挂接状态）。
     scopes.detach(9);
     assert!(
         scopes.wrap_response(9, &response).is_none(),

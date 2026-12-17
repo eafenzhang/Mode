@@ -34,7 +34,7 @@ use host_channels::{
     SETTINGS_SYNC_CHANNEL, SKILLS_CHANNEL, SKILL_SYNC_CHANNEL, SUBAGENTS_CHANNEL, SYSTEM_CHANNEL,
     TERMINAL_CHANNEL, WINDOW_CONTROLLER_CHANNEL,
 };
-use rpc_host::{ChannelServer, FrameRoute, FrameRouter, LocalScopeRegistry};
+use rpc_host::{ChannelServer, FrameRoute, FrameRouter};
 use std::sync::Arc as StdArc;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -45,11 +45,8 @@ const ENV_CHANNELS: &str = "MODE_HOST_INPROCESS_CHANNELS";
 
 /// 一帧的去向。
 pub enum RouteDecision {
-    /// 本地服务面处理；带上剥掉 scope 前缀后的原始 payload 与所属 scope。
-    Local {
-        scope_id: Option<u32>,
-        payload: Vec<u8>,
-    },
+    /// 本地服务面处理；只可能是 base 帧（scoped 帧一律归 Node Host，spec w2 §4）。
+    Local { payload: Vec<u8> },
     /// 已判定为不可处理（畸形帧/非请求）：丢弃，不回帧也不转发。
     Dropped,
     /// 交给遗留 Node Host（逐字节转发）。
@@ -58,14 +55,10 @@ pub enum RouteDecision {
 
 pub struct InprocessState {
     router: FrameRouter,
-    local_tx: UnboundedSender<(Option<u32>, Vec<u8>)>,
+    local_tx: UnboundedSender<Vec<u8>>,
     enabled: bool,
     /// S2 翻面/回滚与退出清理共用同一个 client；健康面只读，不会因持有它而 spawn。
     agent_control: Arc<AgentControlClient>,
-    /// 页面桥声明挂接/回收的 remote scope。scope 生命周期归 Node Host：登记表是
-    /// decide 的**门禁**——只有已挂接 scope 上的请求才由壳内服务面应答，未挂接/
-    /// 已 detach（含登记表不可读时 fail-closed）一律回落 Node（见 decide_route）。
-    scopes: std::sync::Mutex<LocalScopeRegistry>,
     /// 进程级任务事件总线：per-window 频道的 mode-task/window-controller 与
     /// automation 宿主共用同一通知点（终态事件不按窗口分叉）。
     task_events: StdArc<host_channels::mode_task::TaskEventBus>,
@@ -231,28 +224,21 @@ fn resolve_channel_requests(raw: Option<&str>) -> Vec<String> {
     out
 }
 
-/// 路由裁决的纯函数核（`decide` 的可测部分；Control 的登记副作用由调用方处理）。
+/// 生产壳路由器：只接管 base 帧，scoped / 控制帧一律转发 Node Host（spec w2 §4）。
 ///
-/// owned 频道的 scoped 帧只有在 scope **已挂接**时才走本地；未挂接 / 已 detach /
-/// 登记表不可读（fail-closed）一律回落 Node——scope 生命周期归 Node Host，
-/// 幽灵 scope 不能被本地幽灵服务应答（修复：此前登记表只写不读，detach 后的
-/// scoped 请求仍会被本地应答）。
-fn decide_route(route: FrameRoute, attached: Option<&LocalScopeRegistry>) -> RouteDecision {
+/// 单独抽成函数让单测钉住生产构造，避免以后误改回允许 scoped 本地应答。
+fn build_owned_router(owned: &[String]) -> FrameRouter {
+    FrameRouter::base_scope_only(owned.iter().cloned())
+}
+
+/// 路由裁决的纯函数核（`decide` 的可测部分）。
+///
+/// 壳内 `ChannelServer` 只服务 base 帧（`FrameRouter::base_scope_only`）；
+/// `Legacy` 与 `Control`（含 scope-ready / scope-detach）一律逐字节转发给
+/// Node Host（spec w2-transport-cutover.md §4）。
+fn decide_route(route: FrameRoute) -> RouteDecision {
     match route {
-        FrameRoute::Local {
-            payload, scope_id, ..
-        } => {
-            if let Some(scope) = scope_id {
-                let is_attached = match attached {
-                    Some(registry) => registry.is_attached(scope),
-                    None => false,
-                };
-                if !is_attached {
-                    return RouteDecision::Forward;
-                }
-            }
-            RouteDecision::Local { scope_id, payload }
-        }
+        FrameRoute::Local { payload, .. } => RouteDecision::Local { payload },
         FrameRoute::Rejected => RouteDecision::Dropped,
         FrameRoute::Legacy | FrameRoute::Control(_) => RouteDecision::Forward,
     }
@@ -341,8 +327,11 @@ impl InprocessState {
             ));
         }
         let enabled = !owned.is_empty();
-        let router = FrameRouter::new(owned.iter().cloned());
-        let (local_tx, local_rx) = unbounded_channel::<(Option<u32>, Vec<u8>)>();
+        // scoped 帧属于远端工作区会话的远端服务代理（Node Host 的 scoped ChannelServer），
+        // 壳内频道只能答本机 base 帧；否则远端 `system.info`/`file.readdir` 会被本机
+        // 服务应答，目录选择显示本机文件夹（spec w2-transport-cutover.md §4）。
+        let router = build_owned_router(&owned);
+        let (local_tx, local_rx) = unbounded_channel::<Vec<u8>>();
         let task_events = StdArc::new(host_channels::mode_task::TaskEventBus::new());
 
         if enabled {
@@ -387,7 +376,6 @@ impl InprocessState {
             local_tx,
             enabled,
             agent_control,
-            scopes: std::sync::Mutex::new(LocalScopeRegistry::new()),
             task_events,
         })
     }
@@ -410,32 +398,11 @@ impl InprocessState {
         if !self.enabled {
             return RouteDecision::Forward;
         }
-        let route = self.router.route(frame);
-        if let FrameRoute::Control(control) = &route {
-            // 控制帧仍要转发给 Node（scope 生命周期归它），这里同步壳内登记表。
-            if let Ok(mut scopes) = self.scopes.lock() {
-                match control {
-                    rpc_wire::AttachmentControl::ScopeReady(scope_id) => {
-                        scopes.attach(*scope_id);
-                    }
-                    rpc_wire::AttachmentControl::ScopeDetach(scope_id) => {
-                        scopes.detach(*scope_id);
-                    }
-                }
-            }
-            return RouteDecision::Forward;
-        }
-        let guard = self.scopes.lock().ok();
-        decide_route(
-            route,
-            guard
-                .as_deref()
-                .map(|registry| registry as &LocalScopeRegistry),
-        )
+        decide_route(self.router.route(frame))
     }
 
-    pub fn dispatch(&self, scope_id: Option<u32>, payload: Vec<u8>) {
-        if self.local_tx.send((scope_id, payload)).is_err() {
+    pub fn dispatch(&self, payload: Vec<u8>) {
+        if self.local_tx.send(payload).is_err() {
             crate::host::shell_log("inprocess consumer is gone; frame dropped");
         }
     }
@@ -451,7 +418,7 @@ async fn run_consumer(
     task_events: StdArc<host_channels::mode_task::TaskEventBus>,
     mode_builtin_provider_config_path: Option<String>,
     lan_host: Option<Arc<dyn host_channels::lan_access::LanAccessHostPort>>,
-    mut rx: UnboundedReceiver<(Option<u32>, Vec<u8>)>,
+    mut rx: UnboundedReceiver<Vec<u8>>,
     out_tx: UnboundedSender<Vec<u8>>,
 ) {
     let mut generation = supervisor.current().startup_id().to_string();
@@ -464,16 +431,11 @@ async fn run_consumer(
         mode_builtin_provider_config_path.as_deref(),
         lan_host.clone(),
     );
-    let mut scoped: std::collections::HashMap<u32, ChannelServer> =
-        std::collections::HashMap::new();
-    while let Some((scope_id, payload)) = rx.recv().await {
+    while let Some(payload) = rx.recv().await {
         let current = supervisor.current().startup_id().to_string();
         if current != generation {
-            // 换代：对端 id 空间从 0 重新计数，base 与各 scope 的 active 请求都必须释放。
+            // 换代：对端 id 空间从 0 重新计数，base 的 active 请求必须释放。
             base.dispose();
-            for (_, mut server) in scoped.drain() {
-                server.dispose();
-            }
             base = build_server(
                 out_tx.clone(),
                 &owned,
@@ -485,48 +447,9 @@ async fn run_consumer(
             );
             generation = current;
         }
-        match scope_id {
-            None => base.handle_frame(&payload),
-            Some(scope) => {
-                let server = scoped.entry(scope).or_insert_with(|| {
-                    build_server(
-                        scoped_out(&out_tx, scope),
-                        &owned,
-                        &data_root,
-                        &agent_control,
-                        &task_events,
-                        mode_builtin_provider_config_path.as_deref(),
-                        lan_host.clone(),
-                    )
-                });
-                server.handle_frame(&payload);
-            }
-        }
+        base.handle_frame(&payload);
     }
     base.dispose();
-    for (_, mut server) in scoped.drain() {
-        server.dispose();
-    }
-}
-
-/// 每个 remote scope 一个出站包装：回帧必须带 `0xFF + scopeId` 前缀，
-/// 否则对端会当成 base 帧错投。
-fn scoped_out(out: &UnboundedSender<Vec<u8>>, scope_id: u32) -> UnboundedSender<Vec<u8>> {
-    let (tx, mut rx) = unbounded_channel::<Vec<u8>>();
-    let out = out.clone();
-    tauri::async_runtime::spawn(async move {
-        while let Some(payload) = rx.recv().await {
-            match rpc_wire::scope::encode_scoped_frame(scope_id, &payload) {
-                Ok(frame) => {
-                    let _ = out.send(frame);
-                }
-                Err(error) => crate::host::shell_log(&format!(
-                    "inprocess scope wrap failed scope={scope_id}: {error:?}"
-                )),
-            }
-        }
-    });
-    tx
 }
 
 // 频道装配参数随已迁移频道增长；保持单一构造点比拆结构体更不易漏传（同 automation
@@ -748,55 +671,43 @@ mod tests {
     }
 
     #[test]
-    fn scoped_requests_forward_until_the_scope_is_attached() {
-        // scope 生命周期归 Node（spec w2-transport-cutover.md §4）：scope-ready 之前/
-        // detach 之后，scoped 请求回落 Node；挂接期间由本地应答。
-        let router = FrameRouter::new([MEMORY_CHANNEL]);
-        let mut registry = LocalScopeRegistry::new();
+    fn scoped_requests_are_never_answered_by_the_shell() {
+        // spec w2-transport-cutover.md §4：scoped 帧属于远端工作区会话的远端服务面，
+        // 即使频道命中 shell owned 名单也必须转发 Node Host——否则远端
+        // system.info / file.readdir 会被本机频道应答（目录选择显示本机文件夹）。
+        let router = build_owned_router(&[
+            MEMORY_CHANNEL.to_string(),
+            FILE_CHANNEL.to_string(),
+            SYSTEM_CHANNEL.to_string(),
+        ]);
         let scoped =
             rpc_wire::encode_scoped_frame(9, &memory_list_frame(1)).expect("编码 scoped 帧");
-
         assert!(matches!(
-            decide_route(router.route(&scoped), Some(&registry)),
+            decide_route(router.route(&scoped)),
             RouteDecision::Forward
         ));
-        registry.attach(9);
+
+        // scope 控制帧仍归 Node（壳不再本地登记 scope）。
+        let control = rpc_wire::scope::encode_control_frame(
+            &rpc_wire::AttachmentControl::ScopeReady(9),
+        )
+        .expect("编码控制帧");
         assert!(matches!(
-            decide_route(router.route(&scoped), Some(&registry)),
-            RouteDecision::Local {
-                scope_id: Some(9),
-                ..
-            }
-        ));
-        registry.detach(9);
-        assert!(matches!(
-            decide_route(router.route(&scoped), Some(&registry)),
+            decide_route(router.route(&control)),
             RouteDecision::Forward
         ));
     }
 
     #[test]
     fn base_requests_stay_local_and_garbage_drops() {
-        let router = FrameRouter::new([MEMORY_CHANNEL]);
+        let router = build_owned_router(&[MEMORY_CHANNEL.to_string()]);
         assert!(matches!(
-            decide_route(router.route(&memory_list_frame(2)), None),
-            RouteDecision::Local { scope_id: None, .. }
+            decide_route(router.route(&memory_list_frame(2))),
+            RouteDecision::Local { .. }
         ));
         assert!(matches!(
-            decide_route(router.route(&[1, 2, 3]), None),
+            decide_route(router.route(&[1, 2, 3])),
             RouteDecision::Dropped
-        ));
-    }
-
-    #[test]
-    fn unreadable_registry_fails_closed_to_node() {
-        // 登记表锁损坏时宁可回落 Node 也不能本地应答幽灵 scope。
-        let router = FrameRouter::new([MEMORY_CHANNEL]);
-        let scoped =
-            rpc_wire::encode_scoped_frame(7, &memory_list_frame(3)).expect("编码 scoped 帧");
-        assert!(matches!(
-            decide_route(router.route(&scoped), None),
-            RouteDecision::Forward
         ));
     }
 }

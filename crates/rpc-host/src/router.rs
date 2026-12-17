@@ -1,8 +1,8 @@
 //! 帧路由：按频道归属把页面来帧分成「壳内处理」与「交给遗留 Node Host」。
 //!
-//! 归属是**启动期**决定的（`FrameRouter::new` 传入本地频道集合），运行时不热切，
-//! 保证同一频道同一时刻只有一个所有者。路由不修改字节：判定为 `Legacy` 的帧由调用方
-//! 原样转发（含 scoped 前缀）。
+//! 归属是**启动期**决定的（`FrameRouter::new` / `base_scope_only` 传入本地频道集合），
+//! 运行时不热切，保证同一频道同一时刻只有一个所有者。路由不修改字节：判定为 `Legacy`
+//! 的帧由调用方原样转发（含 scoped 前缀）。
 
 use std::collections::HashSet;
 
@@ -32,8 +32,9 @@ pub enum FrameRoute {
 
 pub struct FrameRouter {
     owned: HashSet<String>,
-    /// 是否允许接管带 scope 前缀的帧。壳内接线为每个 scope 复用独立服务面并为回帧加
-    /// `0xFF + scopeId` 前缀，所以用 `new`；`base_scope_only` 留给只服务 base 的场景。
+    /// 是否允许接管带 scope 前缀的帧。产品壳内接线使用 `base_scope_only`：scoped 帧
+    /// 属于远端工作区会话的远端服务面，必须转发给 Node Host（spec w2-transport-cutover.md §4）。
+    /// `new` 的 allow_scoped 仅保留给只服务本机 scope 的本地装配/单测。
     allow_scoped: bool,
 }
 
@@ -46,6 +47,10 @@ impl FrameRouter {
     }
 
     /// 只接管 base scope 的帧；scoped 帧即使频道已移植也转发给 Node Host。
+    ///
+    /// Tauri 壳的生产装配使用本构造：远端 scoped 端口上的 `file` / `system` / `git` /
+    /// `mode-agent` 等请求必须由 Node Host 的 scoped 服务面转发到远端 host，不能由壳内
+    /// 本机频道应答（spec w2-transport-cutover.md §4）。
     pub fn base_scope_only(owned: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allow_scoped: false,
