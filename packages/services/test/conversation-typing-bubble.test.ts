@@ -38,7 +38,7 @@ test("槽位接线：气泡有 testid，retry 优先、typing 次之、ChatLoadi
   );
 });
 
-test("三点跑错位波浪动画，且减少动态效果时静止", async () => {
+test("三点跑错位波浪动画，且功能性等待反馈不被减少动态效果关闭", async () => {
   const source = await readFile(
     new URL("../../../packages/ui/src/v4/ConversationTurnGroup.tsx", import.meta.url),
     "utf8",
@@ -54,10 +54,14 @@ test("三点跑错位波浪动画，且减少动态效果时静止", async () =>
   );
   assert.ok(styles.includes("@keyframes mode-typing-dot-wave"), "styles.css 要定义 keyframes");
   assert.ok(
-    /prefers-reduced-motion: reduce[\s\S]*?\.mode-typing-dot-wave\s*\{\s*animation:\s*none/.test(
+    /\.mode-typing-dot-wave\s*\{\s*animation:\s*mode-typing-dot-wave/.test(styles),
+    "三点要绑定波浪动画",
+  );
+  assert.ok(
+    !/prefers-reduced-motion[\s\S]{0,300}\.mode-typing-dot-wave\s*\{\s*animation:\s*none/.test(
       styles,
     ),
-    "减少动态效果下要停掉动画（静态灰点 + 末点品牌色兜底）",
+    "功能性等待反馈不能因系统减少动态效果被关掉（否则看起来没有动画/一闪而过）",
   );
 });
 

@@ -1017,16 +1017,8 @@ body {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  [data-mode-stream-animate="true"],
-  [data-mode-stream-marker-animate="true"]::marker,
-  [data-mode-tool-stream-animate="true"],
-  [data-mode-chat-loading-animate="true"],
-  [data-mode-collapsible-animate-close="true"][data-state="closed"],
-  [data-mode-collapsible-animate-close="true"][data-state="closed"] > * {
-    animation: none;
-  }
-}
+/* 会话流式/工作中的入场与状态动画属于功能性反馈（表明内容正在实时到达），
+   系统关闭窗口动画时也保留，避免会话页看起来静止或内容「一闪而过」。 */
 
 /* 点赞/点踩选中时的反馈动画：参考微信/X 的做法，只做图标回弹 + 细小粒子飞散两段，
    粒子用 box-shadow 画在 ::after 上且跟随 currentColor，零额外 DOM、不引入新颜色。 */
@@ -1177,14 +1169,9 @@ body {
   }
 }
 
+/* 功能性等待反馈：不随系统「减少动态效果」关闭，否则等首字阶段只剩静态灰点。 */
 .mode-typing-dot-wave {
   animation: mode-typing-dot-wave 1.35s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mode-typing-dot-wave {
-    animation: none;
-  }
 }
 
 .mode-update-charge-progress [data-slot="progress-indicator"] {

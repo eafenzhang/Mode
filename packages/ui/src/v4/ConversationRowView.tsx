@@ -1694,7 +1694,11 @@ const AssistantTextRowView = memo(function AssistantTextRowView({
       {/* MessageResponse 只消费自身声明的 props，不会把 data-* 透传到真实 DOM，
           导致 assistant 正文虽然在 JSX 上标了 selectable，框选逻辑却永远找不到该区域。
           selectable 语义必须放在稳定的 DOM 包装层上，完成态和 streaming 共用同一路径。 */}
-      <div data-conversation-selectable="true" className="w-full text-ui-base">
+      <div
+        data-conversation-selectable="true"
+        className="w-full text-ui-base"
+        data-mode-stream-animate={streaming ? "true" : undefined}
+      >
         <MessageResponse
           renderModeFileCitations
           streaming={streaming}
@@ -2163,6 +2167,9 @@ const ToolCallRowView = memo(function ToolCallRowView({
           workspacePath={context.workspacePath}
           theme={context.theme}
           codePreviewSettings={context.codePreviewSettings}
+          streamingEntranceActive={
+            row.status === "inputStreaming" || row.status === "running"
+          }
           showTodoToolCalls={context.messageStreamShowTodos === true}
           onOpenCodeViewer={context.onOpenCodeViewer}
           onOpenFileLink={context.onOpenFileLink}

@@ -77,6 +77,9 @@ export function ConversationAgentToolCallRow({
         workspacePath={context.workspacePath}
         theme={context.theme}
         codePreviewSettings={context.codePreviewSettings}
+        streamingEntranceActive={
+          item.row.status === "inputStreaming" || item.row.status === "running"
+        }
         showTodoToolCalls={context.messageStreamShowTodos === true}
         onOpenCodeViewer={context.onOpenCodeViewer}
         onOpenFileLink={context.onOpenFileLink}
