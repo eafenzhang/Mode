@@ -283,6 +283,114 @@ impl ResolvedProvider {
             api_format: self.api_format.as_str().to_owned(),
         }
     }
+
+    /// 把会话级归因 header 追加到 `extra_headers`（规范见
+    /// `docs/specs/model-request-attribution-headers.md`）。
+    ///
+    /// 为什么必须在**请求解析时**加而不是在 provider 配置里预置：这些值
+    /// （sessionId）是会话级事实，`ResolvedProvider` 是 provider 级的，
+    /// 后者被跨会话缓存复用。
+    ///
+    /// 与 Node runner（`runner-attribution.ts`）逐条对齐。`x-opencode-session`
+    /// 缺失会让 OpenCode Go 直接 400（"Request is missing x-opencode-session
+    /// and cannot be routed efficiently"），是功能性必需，不是可选遥测。
+    pub fn with_session_attribution_headers(&self, session_id: Option<&str>) -> Self {
+        let mut next = self.clone();
+        next.headers = merge_attribution_headers(&self.headers, &self.base_url, session_id);
+        next
+    }
+}
+
+/// 需要跨 provider 网络边界的归因 header 全名（与 Node runner 一致）。
+const ATTRIBUTION_SESSION_HEADER: &str = "x-session-id";
+const ATTRIBUTION_OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// sessionId 的内部前缀：只服务于 CLI 存储与事件归因，不跨网络边界暴露。
+const SESSION_ID_INTERNAL_PREFIXES: [&str; 2] = ["sess_", "subagent_agent_"];
+
+/// 剥掉内部前缀；剥完为空则保留原值（与 Node `stripHeaderInternalPrefixes` 同义）。
+fn strip_session_id_prefixes(value: &str) -> &str {
+    let mut current = value;
+    for prefix in SESSION_ID_INTERNAL_PREFIXES {
+        if let Some(rest) = current.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                current = rest;
+            }
+        }
+    }
+    current
+}
+
+/// baseUrl 是否 OpenCode Go（`*.opencode.ai` + path 恰为 `/zen/go/v1`）。
+///
+/// 与 Node `isOpenCodeGoBaseUrl` 同口径：host 精确匹配或子域；path 去尾斜杠后
+/// 小写比较。`/zen/v1`（Zen 付费模板）**不**命中——两侧都如此，改动需一起做。
+///
+/// 手写解析而不引 `url` crate：这里只需要 scheme + authority + path 三段，
+/// 为它加一个依赖不划算；解析失败（无 scheme、畸形）一律按「不命中」处理。
+fn is_opencode_go_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    // authority 到第一个 `/`、`?`、`#` 为止。
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let rest_after_authority = &rest[authority_end..];
+    // 去掉 userinfo（`user:pass@host`）。
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let on_domain = host == "opencode.ai" || host.ends_with(".opencode.ai");
+    if !on_domain {
+        return false;
+    }
+    // path 到第一个 `?`/`#` 为止，去尾斜杠后小写比较。
+    let path_end = rest_after_authority
+        .find(['?', '#'])
+        .unwrap_or(rest_after_authority.len());
+    let path = rest_after_authority[..path_end]
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    path == "/zen/go/v1"
+}
+
+/// 组装最终的 `extra_headers`：先去掉已有的同名归因头（避免用户配置里残留的
+/// 旧值与新值并存），再按条件追加。
+fn merge_attribution_headers(
+    headers: &[(String, String)],
+    base_url: &str,
+    session_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            lower != ATTRIBUTION_SESSION_HEADER && lower != ATTRIBUTION_OPENCODE_SESSION_HEADER
+        })
+        .cloned()
+        .collect();
+    let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return merged;
+    };
+    let value = strip_session_id_prefixes(session_id).to_string();
+    merged.push((ATTRIBUTION_SESSION_HEADER.to_string(), value.clone()));
+    // OpenCode Go 才发：该端点在服务端强制要求，缺了直接 400。
+    if is_opencode_go_base_url(base_url) {
+        merged.push((ATTRIBUTION_OPENCODE_SESSION_HEADER.to_string(), value));
+    }
+    merged
 }
 
 /// `Debug` 与 `OpenAiChatConfig` 同口径：密钥恒为掩码，头值（可能是另一把凭据）
@@ -920,4 +1028,126 @@ fn file_fingerprint(path: Option<&Path>) -> String {
         None => "unconfigured".hash(&mut hasher),
     }
     format!("{:016x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod attribution_header_tests {
+    use super::*;
+
+    fn resolved(base_url: &str) -> ResolvedProvider {
+        ResolvedProvider {
+            provider_id: "opencode".to_string(),
+            model_id: "m".to_string(),
+            base_url: base_url.to_string(),
+            api_key: "k".to_string(),
+            api_format: ApiFormat::AnthropicMessages,
+            max_output_tokens: None,
+            context_window: None,
+            headers: Vec::new(),
+        }
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn opencode_go_base_url_matches_exact_host_and_path() {
+        // 命中：官方域名 + 精确 path（大小写、尾斜杠归一）。
+        for url in [
+            "https://opencode.ai/zen/go/v1",
+            "https://opencode.ai/zen/go/v1/",
+            "https://OpenCode.ai/Zen/Go/v1",
+            "https://api.opencode.ai/zen/go/v1",
+        ] {
+            assert!(is_opencode_go_base_url(url), "{url} 应命中");
+        }
+        // 不命中：Zen 付费模板、其它 path、其它域名、畸形。
+        for url in [
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/v1",
+            "https://opencode.ai/zen/go",
+            "https://example.com/zen/go/v1",
+            "https://notopencode.ai/zen/go/v1",
+            "opencode.ai/zen/go/v1",
+            "",
+        ] {
+            assert!(!is_opencode_go_base_url(url), "{url} 不应命中");
+        }
+    }
+
+    #[test]
+    fn session_id_prefixes_are_stripped() {
+        assert_eq!(strip_session_id_prefixes("sess_abc"), "abc");
+        assert_eq!(strip_session_id_prefixes("subagent_agent_xyz"), "xyz");
+        // 剥完为空时保留原值（否则会发出空 header）。
+        assert_eq!(strip_session_id_prefixes("sess_"), "sess_");
+        assert_eq!(strip_session_id_prefixes("plain"), "plain");
+    }
+
+    #[test]
+    fn opencode_go_request_carries_both_session_headers() {
+        let provider =
+            resolved("https://opencode.ai/zen/go/v1").with_session_attribution_headers(Some("sess_abc"));
+        // x-session-id 剥前缀；x-opencode-session 同值。
+        assert_eq!(header(&provider.headers, "x-session-id"), Some("abc"));
+        assert_eq!(
+            header(&provider.headers, "x-opencode-session"),
+            Some("abc"),
+            "OpenCode Go 缺 x-opencode-session 会直接 400"
+        );
+    }
+
+    #[test]
+    fn non_opencode_provider_does_not_send_opencode_session() {
+        let provider =
+            resolved("https://api.anthropic.com").with_session_attribution_headers(Some("sess_abc"));
+        assert_eq!(header(&provider.headers, "x-session-id"), Some("abc"));
+        assert!(
+            header(&provider.headers, "x-opencode-session").is_none(),
+            "非 OpenCode 端点不应收到这个 header"
+        );
+    }
+
+    #[test]
+    fn zen_tier_does_not_get_the_opencode_header_yet() {
+        // 与 Node runner 同口径：/zen/v1 不发。若上游也强制，需两侧一起改。
+        let provider =
+            resolved("https://opencode.ai/zen/v1").with_session_attribution_headers(Some("sess_abc"));
+        assert!(header(&provider.headers, "x-opencode-session").is_none());
+    }
+
+    #[test]
+    fn no_session_id_sends_neither_header() {
+        let provider = resolved("https://opencode.ai/zen/go/v1").with_session_attribution_headers(None);
+        assert!(provider.headers.is_empty(), "无 sessionId 时不应发明 header");
+        // 空串与纯空白同样视为缺失。
+        let blank =
+            resolved("https://opencode.ai/zen/go/v1").with_session_attribution_headers(Some("   "));
+        assert!(blank.headers.is_empty());
+    }
+
+    #[test]
+    fn user_configured_stale_attribution_headers_are_replaced() {
+        // 用户配置里若有同名头（旧值），必须被覆盖而不是并存成两条。
+        let mut provider = resolved("https://opencode.ai/zen/go/v1");
+        provider.headers = vec![
+            ("x-session-id".to_string(), "stale".to_string()),
+            ("x-opencode-session".to_string(), "stale".to_string()),
+            ("x-custom".to_string(), "keep".to_string()),
+        ];
+        let next = provider.with_session_attribution_headers(Some("sess_fresh"));
+        assert_eq!(header(&next.headers, "x-session-id"), Some("fresh"));
+        assert_eq!(header(&next.headers, "x-opencode-session"), Some("fresh"));
+        assert_eq!(header(&next.headers, "x-custom"), Some("keep"), "无关头保留");
+        let session_count = next
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("x-session-id"))
+            .count();
+        assert_eq!(session_count, 1, "同名头只应有一条");
+    }
 }

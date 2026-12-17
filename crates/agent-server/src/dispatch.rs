@@ -214,6 +214,11 @@ impl ProviderSource for HubProviderSource {
         context: Option<&ProviderRequestContext>,
     ) -> Result<Arc<dyn agent_core::ModelProvider>, String> {
         let resolved = self.resolve_provider_facts(provider_id, model_id, context)?;
+        // 会话级归因 header（规范见 docs/specs/model-request-attribution-headers.md）：
+        // 值来自 `context.session_id`。`ResolvedProvider` 是 provider 级、跨会话缓存
+        // 复用，所以在这里按会话注入，而不是在配置解析阶段预置。
+        let resolved = resolved
+            .with_session_attribution_headers(context.map(|ctx| ctx.session_id.as_str()));
         // C2 §4.3：api_format 决定适配器；未支持格式显式报错，不静默回落。
         match resolved.api_format {
             ApiFormat::OpenAiChatCompletions => {
