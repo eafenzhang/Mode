@@ -168,13 +168,16 @@ Control frame 是服务端可读 JSON，**不得含业务明文**。业务明文
 浏览器 Client WebRTC DataChannel (Noise) -> LAN direct (WS/WSS + Noise) -> Relay
 ```
 
-- 两个运行时都按各自顺序**串行**尝试，前两档都失败才回落 Relay；Host 按
-  `transport.selected` 应用结果，不猜数据面。
-- 桌面 Client 先试 LAN：有 direct 候选时整组地址给 2s 总预算（每地址 ≤1.5s，
-  最多 4 个）——直连是纯 WS，`bufferedAmount` 可靠、没有 DTLS/SCTP 拥塞窗口，
-  媒体隧道走它更稳；LAN 未命中再按 `connect.accepted.iceServers` 协商 WebRTC。
-- 浏览器 Client 先试 WebRTC：原生 `RTCPeerConnection` 打洞成功时省掉 Host 上报地址
-  与混合内容判断；失败或 8s 超时再试 LAN，最后 Relay（`web/dataPlane.ts`）。
+- 两个运行时都按各自优先级选路：桌面 LAN 优先于 P2P，浏览器 P2P 优先于 LAN；
+  前两档都失败才回落 Relay；Host 按 `transport.selected` 应用结果，不猜数据面。
+- 桌面 Client：LAN 探测与 P2P 协商**并发启动**（不再串行等 LAN 2s 结束后才开始
+  P2P）。有 direct 候选时整组地址给 2s 总预算（每地址 ≤1.5s，最多 4 个）——直连是
+  纯 WS，`bufferedAmount` 可靠、没有 DTLS/SCTP 拥塞窗口，媒体隧道走它更稳；LAN 成功
+  即选中 `lan` 并取消进行中的 P2P（发送 `p2p.close`、释放 ICE）；LAN 失败则复用已
+  并发进行的 P2P 结果，仍失败才回落 Relay。这样回落 Relay 的总等待是 P2P 8s 预算
+  而不是 LAN 2s + P2P 8s，避免拖慢首连并撞上旧版 Host 的 10.5s 残留选路定时器。
+- 浏览器 Client 仍串行先试 WebRTC：原生 `RTCPeerConnection` 打洞成功时省掉 Host
+  上报地址与混合内容判断；失败或 8s 超时再试 LAN，最后 Relay（`web/dataPlane.ts`）。
 - 「为何桌面与浏览器顺序不同」：顺序差异是产品语义而非缺陷——桌面优先用确定性更强的
   直连（`bufferedAmount` 真实反映 SCTP/内核缓冲），浏览器优先用无需 Host 地址的 P2P。
   因此**同一网络下桌面报 `lan`、浏览器报 `p2p` 是允许的**，状态条按实际选路展示；
@@ -412,6 +415,10 @@ stream.error {streamId, code, message}
     `x-mode-rpc-host-capability`），禁止覆盖 Cookie/Authorization。
 - 后续把 Harness RPC、文件、终端、远程桌面信令/媒体接入同一通道。适配器不得绕过
   Host 本地权限。
+- 连接保活：Client 对已建立的 v3 连接每 20s 发送一次业务层 `ping` 帧（Host 回
+  `pong`），10s 内未收到 pong 即判定数据面半开，立即丢弃缓存连接并拒绝同 host 在途
+  RPC（下一次操作会重新建链）。保活同时维持 Relay/DataChannel 的 NAT/LB 活跃度，
+  避免空闲数分钟后首条 RPC 要等满 15s 超时才触发重连。
 
 ## 8. 账号服务 API
 
@@ -646,6 +653,15 @@ P3 已接线的部分：
   （capability + `/ws/host`）遇到「远程 RPC 超时 / 远程连接已断开，请重试 /
   relay socket closed」时在旧连接已丢弃/关闭后自动重试一次（间隔 200ms），确定性
   错误不重试。
+- 2026-12-17 真机「发消息很慢很卡」：远程工作区空闲约 4 分钟后首条消息触发
+  `/api/rpc-host-capability` 时，缓存的 Relay 数据面已被 NAT/LB 静默断开，RPC 等满
+  15s 超时才丢弃连接重连；重连又可能再等 8s P2P 协商（且旧 Host 定时器会再次杀连接），
+  造成数十秒卡顿。修复：业务 `ping/pong` 20s 保活 + 10s 看门狗主动发现半开连接；
+  工作区挂接的 `server-info` / `capability` RPC 超时由 15s 缩到 8s；P2P 冷却窗改为
+  完整 60s 时间窗（降级 Relay 成功后不清除，仅 P2P 成功建链清除），避免连续重连反复
+  支付 8s 协商与旧 Host 定时器风险。桌面选路把 LAN 探测与 P2P 协商改为并发启动
+  （仍 LAN 优先，LAN 命中即取消 P2P），回落 Relay 的等待从 10s+ 降到 8s 以内，
+  也避免首连撞上旧 Host 的 10.5s 残留选路定时器。
 
 仍在进行：
 

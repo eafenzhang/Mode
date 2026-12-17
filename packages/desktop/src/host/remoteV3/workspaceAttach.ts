@@ -8,7 +8,9 @@ import {
   type ServerRemoteInfo,
 } from "@mode/shared";
 
-const CAPABILITY_TIMEOUT_MS = 15_000;
+// 本机 API（server-info / capability）正常 <2s；超时只用于尽早发现缓存连接已半开，
+// 避免空闲后首条消息先白等 15s 再触发重连。
+const CAPABILITY_TIMEOUT_MS = 8_000;
 const RECONNECT_BASE_MS = 300;
 const RECONNECT_MAX_MS = 5_000;
 const MAX_RECONNECT_ATTEMPTS = 10;

@@ -1136,6 +1136,12 @@ pub fn event_to_deltas(event: &SessionEvent, state: &mut LiveDeltaState) -> Vec<
                     last_error,
                     api_retry: None,
                 }),
+                // 失败终态必须同步退出 running 的 enqueue 输入路由；只改 control 会让 UI
+                // 继续把下一条消息当“加入队列”，看起来发送很慢或卡住不动。
+                input_routing: Some(InputRouting {
+                    mode: InputRoutingMode::StartNow,
+                    reason_code: None,
+                }),
                 ..empty_patch()
             }));
         }
@@ -1853,5 +1859,71 @@ mod pending_interaction_tests {
         // 列表变空（UI 据此关弹窗）。
         assert_eq!(patch.pending_interactions.as_deref(), Some(&[][..]));
         assert!(state.pending_interactions.is_empty());
+    }
+
+    #[test]
+    fn turn_failed_resets_input_routing_to_start_now() {
+        let started = SessionEvent {
+            event_id: "evt-turn-started".to_string(),
+            session_id: "sess_probe".to_string(),
+            turn_id: Some("turn_1".to_string()),
+            seq: 1,
+            trace_id: None,
+            timestamp: 1_700_000_000_000,
+            delivery_kind: None,
+            event_type: SessionEventType::TurnStarted,
+            payload: Some(serde_json::json!({
+                "turnNumber": 1,
+                "input": "hi",
+                "messageId": "turn_1"
+            })),
+        };
+        let mut state = LiveDeltaState::from_snapshot(0);
+        let started_deltas = event_to_deltas(&started, &mut state);
+        let running_patch = started_deltas
+            .iter()
+            .find_map(|delta| match delta {
+                ConversationDelta::StateUpdated(update) => Some(&update.patch),
+                _ => None,
+            })
+            .expect("TurnStarted 必须产出 state.updated");
+        assert_eq!(
+            running_patch.input_routing.as_ref().map(|routing| &routing.mode),
+            Some(&InputRoutingMode::Enqueue),
+            "running 时输入路由为 enqueue"
+        );
+
+        let failed = SessionEvent {
+            event_id: "evt-turn-failed".to_string(),
+            session_id: "sess_probe".to_string(),
+            turn_id: Some("turn_1".to_string()),
+            seq: 2,
+            trace_id: None,
+            timestamp: 1_700_000_001_000,
+            delivery_kind: None,
+            event_type: SessionEventType::TurnFailed,
+            payload: Some(serde_json::json!({
+                "turnPhase": "error",
+                "error": {
+                    "type": "provider_error",
+                    "message": "boom",
+                    "code": "provider_error"
+                }
+            })),
+        };
+        let failed_deltas = event_to_deltas(&failed, &mut state);
+        let failed_patch = failed_deltas
+            .iter()
+            .find_map(|delta| match delta {
+                ConversationDelta::StateUpdated(update) => Some(&update.patch),
+                _ => None,
+            })
+            .expect("TurnFailed 必须产出 state.updated");
+        assert_eq!(
+            failed_patch.input_routing.as_ref().map(|routing| &routing.mode),
+            Some(&InputRoutingMode::StartNow),
+            "失败终态必须把 inputRouting 复位为 startNow，否则 UI 卡在加入队列"
+        );
+        assert_eq!(failed_patch.control.as_ref().map(|control| control.can_stop), Some(false));
     }
 }

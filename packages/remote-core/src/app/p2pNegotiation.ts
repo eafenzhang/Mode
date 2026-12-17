@@ -53,6 +53,7 @@ export class P2PNegotiation {
   private readonly options: P2PNegotiationOptions;
   private initiator: P2PInitiator | null = null;
   private initiatorConnectionId: string | null = null;
+  private cancelInitiatorNegotiation: (() => void) | null = null;
   private readonly responders = new Map<string, PeerEntry>();
   private readonly iceServers = new Map<string, IceServerPayload[]>();
   /** 每连接已接收的远端候选数：超出上限按协议错误处理，防止候选洪水。 */
@@ -96,6 +97,12 @@ export class P2PNegotiation {
     }
   }
 
+  /** 取消进行中的 initiator 协商（LAN 直连先成功时）：释放 ICE 并通知对端放弃 p2p。 */
+  cancelInitiator(connectionId: string): void {
+    if (this.initiatorConnectionId !== connectionId) return;
+    this.cancelInitiatorNegotiation?.();
+  }
+
   /** Client 侧：offer → answer → DataChannel；失败/超时返回 undefined 回落 Relay。 */
   negotiateAsInitiator(
     connectionId: string,
@@ -107,6 +114,7 @@ export class P2PNegotiation {
     return new Promise((resolve) => {
       let settled = false;
       let reported = false;
+      let timer: NodeJS.Timeout | undefined;
       // 错误上报与「是否已收敛」解耦：协商超时与失败事件可能同一 tick 触发，
       // 但日志必须留下原因（否则只剩一个没有 code 的静默回落）。
       const report = (error: RemoteError): void => {
@@ -119,8 +127,10 @@ export class P2PNegotiation {
       done = (socket?: RemoteSocket, reason?: string) => {
         if (settled) return;
         settled = true;
+        if (timer) clearTimeout(timer);
         this.initiator = null;
         this.initiatorConnectionId = null;
+        this.cancelInitiatorNegotiation = null;
         unsubscribeFailure?.();
         if (!socket) {
           initiator.close();
@@ -134,12 +144,13 @@ export class P2PNegotiation {
         }
         resolve(socket);
       };
+      this.cancelInitiatorNegotiation = () => done(undefined, "cancelled");
       const unsubscribeFailure = initiator.onTransportFailure?.(() => {
         // 连接状态直接 failed：不必等满 8s 协商超时。
         report(new RemoteError("p2p_failed", "P2P 连接建立失败", { retryable: true }));
         done(undefined, "transport failed");
       });
-      const timer = setTimeout(() => done(undefined, "negotiation timeout"), this.timeoutMs);
+      timer = setTimeout(() => done(undefined, "negotiation timeout"), this.timeoutMs);
       timer.unref?.();
       initiator.onLocalCandidate((candidate, sdpMid) => {
         this.options.send({
@@ -276,6 +287,7 @@ export class P2PNegotiation {
   }
 
   close(): void {
+    this.cancelInitiatorNegotiation?.();
     this.initiator?.close();
     this.initiator = null;
     this.initiatorConnectionId = null;

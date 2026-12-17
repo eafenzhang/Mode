@@ -308,6 +308,33 @@ test("协商失败时向对端发出 p2p.close（不再只靠超时）", async (
   negotiation.close();
 });
 
+test("LAN 命中时可取消进行中的 P2P 协商并通知对端", async () => {
+  const initiator = new FakeInitiator({ silent: true });
+  const sent: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  const negotiation = new P2PNegotiation({
+    adapter: {
+      createInitiator: () => initiator,
+      createResponder: () => {
+        throw new Error("client 不创建 responder");
+      },
+    },
+    timeoutMs: 5_000,
+    send: (frame) => sent.push(frame as { type: string; payload: Record<string, unknown> }),
+    waitForFrame: () => new Promise(() => undefined),
+    onError: () => undefined,
+  });
+
+  const pending = negotiation.negotiateAsInitiator("conn-cancel", []);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  negotiation.cancelInitiator("conn-cancel");
+  const socket = await pending;
+  assert.equal(socket, undefined, "取消后应回落（由 LAN 选中）");
+  const close = sent.find((frame) => frame.type === "p2p.close");
+  assert.ok(close, "取消也必须通知对端释放 responder/ICE");
+  assert.match(String(close.payload.reason), /cancelled/u);
+  negotiation.close();
+});
+
 test("收到对端 p2p.close 时释放该连接的 pending 状态", () => {
   const adapter: P2PAdapter = {
     createInitiator: () => new FakeInitiator(),

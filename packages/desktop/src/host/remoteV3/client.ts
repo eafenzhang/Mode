@@ -40,8 +40,12 @@ import {
   type RemoteV3ClientProfile,
 } from "./identity.js";
 import { describeFailure, isClientCredentialFailure } from "./clientErrors.js";
+import { ConnectionKeepalive } from "./keepalive.js";
 import { createWeriftP2PAdapter } from "./p2pWerift.js";
 import { connectDirectWebSocket } from "./wsSocket.js";
+
+const CONNECTION_KEEPALIVE_INTERVAL_MS = 20_000;
+const CONNECTION_KEEPALIVE_TIMEOUT_MS = 10_000;
 
 export interface RemoteV3ClientRuntimeDeps {
   credentials: ICredentialService;
@@ -67,6 +71,7 @@ interface ClientConnection {
   link: ControlLink;
   connection: RemoteConnection;
   mux: StreamMux;
+  keepalive: ConnectionKeepalive;
   /** 本次连接实际选中的数据面；RPC 超时时据此判断是否值得禁用 P2P 重试。 */
   readonly transport: string | null;
 }
@@ -291,6 +296,7 @@ export class RemoteV3ClientRuntime {
 
   dispose(): void {
     for (const entry of this.connections.values()) {
+      entry.keepalive.stop();
       entry.mux.dispose();
       entry.link.close();
     }
@@ -320,9 +326,8 @@ export class RemoteV3ClientRuntime {
   /**
    * 丢弃缓存的连接（可选同时禁用 P2P）；下次 getConnection 会重新建链。
    *
-   * P2P 禁用只对**本次**重试生效：链路一旦整体重建成功就自动解除，否则一次网络抖动
-   * 会让该 Host 在进程存续期内永久退化成 LAN/Relay（网络已恢复也无法自愈）。
-   * 解除点在 `startClient` 建链成功后，而不是这里——重试前仍需保持禁用。
+   * P2P 冷却按 `P2P_COOLDOWN_MS` 时间窗过期：降级 Relay 建链成功不会提前清除冷却，
+   * 否则连续重连仍会每次多等 8s 协商，旧 Host 还会再次触发残留选路定时器。
    */
   private resetConnection(hostDeviceId: string, options: { disableP2p: boolean }): void {
     if (options.disableP2p) {
@@ -335,6 +340,7 @@ export class RemoteV3ClientRuntime {
     const existing = this.connections.get(hostDeviceId);
     if (!existing) return;
     this.connections.delete(hostDeviceId);
+    existing.keepalive.stop();
     existing.mux.dispose();
     existing.link.close();
   }
@@ -572,16 +578,16 @@ export class RemoteV3ClientRuntime {
     try {
       await link.start();
       const connection = await link.connect(hostDeviceId);
-      // 本次尝试过 P2P 却仍回落到 Relay：进入冷却窗，下一次重连直接跳过 8s 协商，
+      // 本次尝试过 P2P 却仍回落到 Relay：进入冷却窗，后续重连直接跳过 8s 协商，
       // 既避免重复等待，也绕开旧版 Host 的 10.5s 选路定时器窗口（LAN 2s + P2P 8s
       // 之后才到 Relay attach 会触发残留定时器把 session 提前 fail）。
-      // 若本次确实选中 P2P 或 LAN（未走 P2P 回落），则清掉历史冷却，避免永久降级。
+      // 冷却按时间窗自然过期；只有真正选中 P2P 才清除（降级 Relay 成功不清理）。
       if (p2pOffered && selectedTransport === "relay") {
         this.p2pCooldownUntil.set(
           hostDeviceId,
           Date.now() + RemoteV3ClientRuntime.P2P_COOLDOWN_MS,
         );
-      } else {
+      } else if (selectedTransport === "p2p") {
         this.p2pCooldownUntil.delete(hostDeviceId);
       }
       const mux = new StreamMux({
@@ -590,24 +596,43 @@ export class RemoteV3ClientRuntime {
         // 媒体隧道按数据面真实水位丢旧帧（spec: remote-desktop-latency §2.3）。
         getBufferedAmount: () => connection.bufferedAmount,
       });
+      const keepalive = new ConnectionKeepalive({
+        intervalMs: CONNECTION_KEEPALIVE_INTERVAL_MS,
+        timeoutMs: CONNECTION_KEEPALIVE_TIMEOUT_MS,
+        sendPing: () => connection.send({ v: 1, type: "ping" }),
+        onTimeout: () => {
+          if (this.connections.get(hostDeviceId)?.connection !== connection) return;
+          this.deps.log(
+            `remote_v3_keepalive_timeout host=${hostDeviceId.slice(0, 8)} transport=${selectedTransport ?? "-"}`,
+          );
+          this.resetConnection(hostDeviceId, { disableP2p: false });
+        },
+      });
       const entry: ClientConnection = {
         link,
         connection,
         mux,
+        keepalive,
         get transport() {
           return selectedTransport;
         },
       };
       this.connections.set(hostDeviceId, entry);
       connection.onFrame((frame) => {
+        if (frame.type === "pong") {
+          keepalive.notifyPong();
+          return;
+        }
         if (!mux.handle(frame)) this.dispatch(frame);
       });
       connection.onClose(() => {
+        keepalive.stop();
         mux.dispose();
         if (this.connections.get(hostDeviceId) === entry) this.connections.delete(hostDeviceId);
         // 断链后不要等 15s RPC 超时：同设备的在途请求立刻失败，调用方可以马上重试。
         this.rejectPendingForHost(hostDeviceId, new Error("远程连接已断开，请重试"));
       });
+      keepalive.start();
       return entry;
     } catch (error) {
       // 已选出 Relay 但 attach/握手阶段失败（旧 Host 定时器或链路抖动）：同样冷却 P2P，

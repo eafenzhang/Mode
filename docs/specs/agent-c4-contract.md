@@ -879,7 +879,10 @@ T4 分三个切片落地：
 **规则**（Rust 侧行为契约）：
 
 - `control.lastError` 在 turn 失败后**必须非 null**，直到下一次 turn 开始或会话
-  重新加载。`SessionErrorInfo` 各字段口径：
+  重新加载。`TurnFailed` 的 `state.updated` 必须同时把
+  `inputRouting.mode` 复位为 `startNow`（与 `canStop:false` / `phase:"error"` 同帧）；
+  否则渲染层一直按 running 时的 `enqueue` 路由，下一条消息被当作“加入队列”而不是
+  立即发送，表现为「发消息很慢/卡住不动」。`SessionErrorInfo` 各字段口径：
   - `code`：优先 `TurnFailedPayload.error.code`，其次 `error.type`，兜底
     `"runtime_error"`（与既有 `emit_turn_failed` 的 `runtime_error` 同口径）。
   - `message`：`TurnFailedPayload.error.message`，空串兜底

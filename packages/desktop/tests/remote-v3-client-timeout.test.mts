@@ -47,6 +47,7 @@ for (const transport of ["lan", "relay"] as const) {
     let sent = 0;
     let closed = 0;
     let disposed = 0;
+    let keepaliveStopped = 0;
     const fakeConnection = {
       transport,
       connection: {
@@ -57,6 +58,11 @@ for (const transport of ["lan", "relay"] as const) {
       mux: {
         dispose: () => {
           disposed += 1;
+        },
+      },
+      keepalive: {
+        stop: () => {
+          keepaliveStopped += 1;
         },
       },
       link: {
@@ -78,6 +84,7 @@ for (const transport of ["lan", "relay"] as const) {
     assert.equal(sent, 1, "LAN/Relay 超时不自动重放请求（避免非幂等 RPC 重复执行）");
     assert.equal(closed, 1, "超时后必须关闭缓存连接");
     assert.equal(disposed, 1, "超时后必须释放 mux");
+    assert.equal(keepaliveStopped, 1, "丢弃连接时必须停掉保活定时器");
     assert.equal(connections.has(hostDeviceId), false, "下一次重试必须重新建链而不是复用死连接");
     assert.ok(
       logs.some((line) => line.includes("remote_v3_rpc_timeout")),

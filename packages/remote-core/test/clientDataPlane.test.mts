@@ -40,12 +40,21 @@ function fakeP2P(result: RemoteSocket | undefined): P2PNegotiation {
   } as unknown as P2PNegotiation;
 }
 
-test("LAN 直连可用时优先 lan，不触发 p2p 协商", async () => {
+test("LAN 直连可用时优先 lan，并取消并行启动的 p2p 协商", async () => {
   let negotiated = false;
+  let cancelled = 0;
+  let resolveP2p: (value: RemoteSocket | undefined) => void = () => undefined;
+  const pendingP2p = new Promise<RemoteSocket | undefined>((resolve) => {
+    resolveP2p = resolve;
+  });
   const p2p = {
-    negotiateAsInitiator: async () => {
+    negotiateAsInitiator: () => {
       negotiated = true;
-      return undefined;
+      return pendingP2p;
+    },
+    cancelInitiator: () => {
+      cancelled += 1;
+      resolveP2p(undefined);
     },
   } as unknown as P2PNegotiation;
   const socket = fakeSocket();
@@ -59,23 +68,38 @@ test("LAN 直连可用时优先 lan，不触发 p2p 协商", async () => {
   });
   assert.equal(selection.transport, "lan");
   assert.equal(selection.socket, socket);
-  assert.equal(negotiated, false, "LAN 命中后不应再协商 p2p");
+  assert.equal(negotiated, true, "p2p 与 LAN 并发启动，避免串行等待");
+  assert.equal(cancelled, 1, "LAN 命中后必须取消进行中的 p2p 协商");
 });
 
-test("LAN 失败且 p2pPreferred 时回落 p2p", async () => {
+test("LAN 失败且 p2pPreferred 时回落 p2p（并发启动，不等待 LAN 结束才协商）", async () => {
   const socket = fakeSocket();
+  let p2pStartedBeforeLanFinished = false;
+  let lanFinished = false;
   const selection = await selectClientDataPlane({
     accepted: accepted({
       p2pPreferred: true,
       direct: { ticket: "t", addresses: ["192.168.1.2:45880"] },
     }),
-    p2p: fakeP2P(socket),
+    p2p: {
+      negotiateAsInitiator: async () => {
+        p2pStartedBeforeLanFinished = !lanFinished;
+        return socket;
+      },
+    } as unknown as P2PNegotiation,
     openDirectSocket: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      lanFinished = true;
       throw new Error("unreachable");
     },
   });
   assert.equal(selection.transport, "p2p");
   assert.equal(selection.socket, socket);
+  assert.equal(
+    p2pStartedBeforeLanFinished,
+    true,
+    "P2P 协商必须在 LAN 探测期间已启动（并发而非串行）",
+  );
 });
 
 test("没有 direct 候选时直接协商 p2p", async () => {
